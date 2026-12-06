@@ -142,7 +142,8 @@ sed -e "s/__DOMAIN__/$DOMAIN/g" -e "s/__EDGE_SECRET__/$EDGE_SECRET/g" \
 chmod 600 /etc/nginx/sites-available/sanad.conf
 ln -sf /etc/nginx/sites-available/sanad.conf /etc/nginx/sites-enabled/sanad.conf
 rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
+nginx -t
+systemctl reload nginx
 
 echo "==> HTTPS certificates (Let's Encrypt)"
 if [[ -n "$EMAIL" ]]; then CERT_MAIL=(-m "$EMAIL"); else CERT_MAIL=(--register-unsafely-without-email); fi

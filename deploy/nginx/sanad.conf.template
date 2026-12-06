@@ -9,6 +9,9 @@
 
 server_tokens off;
 
+# The secret is 48 characters: larger than the default bucket (64 bytes incl. overhead).
+map_hash_bucket_size 128;
+
 map $http_x_sanad_edge_secret $sanad_client_ip {
     default             $remote_addr;
     "__EDGE_SECRET__"   $http_x_forwarded_for;
