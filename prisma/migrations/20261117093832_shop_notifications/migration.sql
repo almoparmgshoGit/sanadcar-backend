@@ -17,6 +17,8 @@ WHERE s."ownerId" = n."userId"
     n."target" ? 'traderInvoiceId'
     OR n."target" ? 'traderBookingId'
     OR n."target" ? 'shopMemberId'
-    OR n."kind" IN ('NEW_REVIEW', 'PAYOUT', 'SHOP_REVIEW', 'OFFER')
-    OR (n."kind" = 'NOTE' AND n."target" IS NULL)
+    -- Compared as text: NEW_REVIEW, OFFER and NOTE are added to the enum by later migrations,
+    -- so as enum literals they fail on a fresh database.
+    OR n."kind"::text IN ('NEW_REVIEW', 'PAYOUT', 'SHOP_REVIEW', 'OFFER')
+    OR (n."kind"::text = 'NOTE' AND n."target" IS NULL)
   );
