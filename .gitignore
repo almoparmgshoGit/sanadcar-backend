@@ -1,0 +1,19 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# build / deps
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# generated Prisma client
+src/generated/
+
+# user uploads
+uploads/
+
+# logs
+*.log

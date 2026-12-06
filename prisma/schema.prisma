@@ -1,0 +1,1016 @@
+// Sanad Car — database schema.
+// Money is always stored as integer halalas (1 SAR = 100 halalas). Never floats.
+// Primary keys are random UUIDs so IDs cannot be guessed or enumerated (IDOR defense in depth).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Users & auth ─────────────────────────────
+
+enum Role {
+  CUSTOMER
+  TRADER
+  ADMIN
+}
+
+enum AccountType {
+  INDIVIDUAL
+  BUSINESS
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+model User {
+  id                   String      @id @default(uuid()) @db.Uuid
+  /// Saudi mobile without country code: 9 digits starting with 5.
+  phone                String      @unique @db.VarChar(9)
+  name                 String      @db.VarChar(60)
+  accountType          AccountType
+  role                 Role        @default(CUSTOMER)
+  region               String      @db.VarChar(40)
+  governorate          String      @db.VarChar(40)
+  passwordHash         String
+  /// Null until the registration OTP is verified. Unverified users cannot sign in.
+  phoneVerifiedAt      DateTime?
+  status               UserStatus  @default(ACTIVE)
+  /// Account lockout against brute force / password spraying.
+  failedLoginCount     Int         @default(0)
+  lockedUntil          DateTime?
+  passwordChangedAt    DateTime    @default(now())
+  notificationsEnabled Boolean     @default(true)
+  /// Shop owners: in-app notifications when an invoice is paid.
+  notifyPayments       Boolean     @default(true)
+  /// Shop owners: in-app notifications for new customer reviews.
+  notifyReviews        Boolean     @default(true)
+  /// Wallet balance in halalas (refunds in, wallet payments out). Never negative (DB CHECK).
+  walletBalance        Int         @default(0)
+  /// Optional contact email (not a login identity, not verified). Stored lower-cased.
+  email                String?     @db.VarChar(254)
+  /// Server-generated profile photo file name (uuid.jpg). Private: served to the owner only.
+  avatarFile           String?     @unique @db.VarChar(60)
+  /// Set when the user deletes their account: personal data is erased, financial records are kept.
+  deletedAt            DateTime?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  sessions           Session[]
+  actionTokens       ActionToken[]
+  shop               Shop?
+  invoices           Invoice[]           @relation("CustomerInvoices")
+  payments           Payment[]
+  reviews            Review[]
+  notifications      Notification[]
+  reviewReports      ReviewReport[]
+  favorites          Favorite[]
+  vehicles           Vehicle[]
+  walletTransactions WalletTransaction[]
+  refunds            Refund[]
+  staffNotes         StaffNote[]
+  shopMemberships    ShopMember[]
+  shopSessions       ShopSession[]
+  shopActivities     ShopActivity[]
+}
+
+/// One login on one device. Groups a chain (family) of rotated refresh tokens.
+/// Revoking the session kills both the refresh chain and every access token that carries its id.
+model Session {
+  id            String    @id @default(uuid()) @db.Uuid
+  userId        String    @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime  @default(now())
+  /// Absolute lifetime: refresh rotation cannot extend a session past this.
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?   @db.VarChar(40)
+  userAgent     String?   @db.VarChar(200)
+  ip            String?   @db.VarChar(64)
+
+  refreshTokens RefreshToken[]
+  shopSessions  ShopSession[]
+
+  @@index([userId])
+}
+
+/// Opaque refresh tokens. Only a SHA-256 hash is stored, never the token itself.
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  sessionId String    @db.Uuid
+  session   Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique @db.Char(64)
+  createdAt DateTime  @default(now())
+  expiresAt DateTime
+  /// Set when rotated. Presenting a used token again = theft → the whole session is revoked.
+  usedAt    DateTime?
+
+  @@index([sessionId])
+}
+
+enum OtpPurpose {
+  REGISTER
+  RESET_PASSWORD
+}
+
+model OtpCode {
+  id         String     @id @default(uuid()) @db.Uuid
+  phone      String     @db.VarChar(9)
+  purpose    OtpPurpose
+  /// HMAC-SHA256(pepper, phone|purpose|code). The code itself is never stored.
+  codeHash   String     @db.Char(64)
+  attempts   Int        @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([phone, purpose, createdAt])
+}
+
+/// Reverse OTP over WhatsApp: the app receives a one-time token, the user sends it to our WhatsApp
+/// number from the phone it is bound to, and only then is an OTP issued and sent back in that chat.
+model WhatsappChallenge {
+  id        String     @id @default(uuid()) @db.Uuid
+  phone     String     @db.VarChar(9)
+  purpose   OtpPurpose
+  /// HMAC-SHA256(pepper, token). The token itself is never stored.
+  tokenHash String     @unique @db.Char(64)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime   @default(now())
+
+  @@index([phone, purpose, createdAt])
+}
+
+/// Inbound WhatsApp messages already handled (Meta retries webhooks) and per-sender reply limits.
+model WhatsappInbound {
+  /// Meta's message id (wamid…).
+  id        String   @id @db.VarChar(160)
+  /// Sender in international format without "+", e.g. 9665XXXXXXXX.
+  sender    String   @db.VarChar(20)
+  createdAt DateTime @default(now())
+
+  @@index([sender, createdAt])
+}
+
+enum ActionTokenPurpose {
+  RESET_PASSWORD
+}
+
+/// Single-use, short-lived tokens issued after an OTP is verified (e.g. password reset).
+model ActionToken {
+  id        String             @id @default(uuid()) @db.Uuid
+  userId    String             @db.Uuid
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   ActionTokenPurpose
+  tokenHash String             @unique @db.Char(64)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime           @default(now())
+
+  @@index([userId])
+}
+
+// ───────────────────────────── Catalog ─────────────────────────────
+
+model Category {
+  /// Seeded categories keep their slug (shared with the mobile app's images, e.g. "maintenance").
+  /// Categories created from the dashboard get a random id ("c_" + 24 hex chars), never a sequence.
+  id         String  @id @db.VarChar(32)
+  name       String  @db.VarChar(60)
+  nameEn     String  @default("") @db.VarChar(60)
+  shortName  String  @db.VarChar(30)
+  listTitle  String  @db.VarChar(60)
+  /// Icon key from a fixed allow-list (validated by the API).
+  icon       String  @default("wrench") @db.VarChar(20)
+  sortOrder  Int     @default(0)
+  comingSoon Boolean @default(false)
+  /// Hidden categories are not listed in the app (existing shops keep their category).
+  visible    Boolean @default(true)
+  /// Shown in the home screen's category row.
+  onHome     Boolean @default(false)
+
+  shops Shop[]
+}
+
+enum ShopStatus {
+  DRAFT
+  PENDING
+  CHANGES_REQUESTED
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum WeekDay {
+  SAT
+  SUN
+  MON
+  TUE
+  WED
+  THU
+  FRI
+}
+
+model Shop {
+  id               String     @id @default(uuid()) @db.Uuid
+  /// One shop per trader account.
+  ownerId          String     @unique @db.Uuid
+  owner            User       @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  name             String     @db.VarChar(80)
+  categoryId       String     @db.VarChar(32)
+  category         Category   @relation(fields: [categoryId], references: [id])
+  /// Commercial register number, 10 digits.
+  crNumber         String     @unique @db.VarChar(10)
+  phone            String     @db.VarChar(9)
+  about            String     @default("") @db.VarChar(500)
+  latitude         Float
+  longitude        Float
+  address          String     @db.VarChar(200)
+  days             WeekDay[]
+  /// Minutes from midnight (0..1439).
+  opensAt          Int
+  closesAt         Int
+  status           ShopStatus @default(DRAFT)
+  /// Set by the review team only.
+  verified         Boolean    @default(false)
+  reviewNote       String?    @db.VarChar(500)
+  attempt          Int        @default(0)
+  submittedAt      DateTime?
+  reviewedAt       DateTime?
+  /// Denormalised rating aggregate, maintained in the same transaction as reviews.
+  ratingSum        Int        @default(0)
+  reviewsCount     Int        @default(0)
+  /// Payouts to this shop are paused by the finance team (complaint, investigation…).
+  payoutHold       Boolean    @default(false)
+  payoutHoldReason String?    @db.VarChar(300)
+  /// VAT registration number (15 digits, starts and ends with 3). Shown on the shop's invoices.
+  vatNumber        String?    @db.VarChar(15)
+  /// The owner temporarily hid the shop from discovery (holidays). Direct links still open it.
+  pausedByOwner    Boolean    @default(false)
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  services      ShopService[]
+  photos        ShopPhoto[]
+  invoices      Invoice[]
+  refunds       Refund[]
+  staffNotes    StaffNote[]
+  reviews       Review[]
+  bankAccount   ShopBankAccount?
+  payouts       Payout[]
+  favoritedBy   Favorite[]
+  banners       Banner[]
+  offers        Offer[]
+  members       ShopMember[]
+  activities    ShopActivity[]
+  notifications Notification[]
+
+  @@index([status, categoryId])
+  @@index([latitude, longitude])
+}
+
+model ShopService {
+  id        String  @id @default(uuid()) @db.Uuid
+  shopId    String  @db.Uuid
+  shop      Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  name      String  @db.VarChar(80)
+  /// Halalas.
+  price     Int
+  priceFrom Boolean @default(false)
+  duration  String? @db.VarChar(30)
+  sortOrder Int     @default(0)
+
+  @@index([shopId])
+}
+
+model ShopPhoto {
+  id        String   @id @default(uuid()) @db.Uuid
+  shopId    String   @db.Uuid
+  shop      Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  /// Server-generated file name (uuid + extension). Never user supplied.
+  fileName  String   @unique @db.VarChar(60)
+  mimeType  String   @db.VarChar(20)
+  size      Int
+  width     Int
+  height    Int
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([shopId])
+}
+
+// ───────────────────────────── Invoices & payments ─────────────────────────────
+
+enum InvoiceStatus {
+  UNPAID
+  /// Locked while a payment attempt is in flight (prevents double payment).
+  PROCESSING
+  PAID
+  /// Paid to the shop directly in cash, recorded by the shop. Never part of payouts or platform commission.
+  PAID_CASH
+  CANCELLED
+}
+
+enum PaymentMethod {
+  APPLEPAY
+  MADA
+  CARD
+  TABBY
+  /// Paid entirely from the customer's wallet balance.
+  WALLET
+}
+
+model Invoice {
+  id             String        @id @default(uuid()) @db.Uuid
+  number         String        @unique @db.VarChar(20)
+  shopId         String        @db.Uuid
+  shop           Shop          @relation(fields: [shopId], references: [id], onDelete: Restrict)
+  customerId     String        @db.Uuid
+  customer       User          @relation("CustomerInvoices", fields: [customerId], references: [id], onDelete: Restrict)
+  car            String        @db.VarChar(80)
+  /// One of CAR_COLORS (Arabic label), optional.
+  carColor       String?       @db.VarChar(20)
+  /// Server-generated stored file name of the optional car photo. Never exposed to clients.
+  carPhotoFile   String?       @db.VarChar(60)
+  status         InvoiceStatus @default(UNPAID)
+  /// All amounts in halalas, computed by the server from the items. Never accepted from clients.
+  subtotal       Int
+  vat            Int
+  total          Int
+  dueDate        DateTime
+  issuedAt       DateTime      @default(now())
+  paidAt         DateTime?
+  cancelledAt    DateTime?
+  paymentId      String?       @db.Uuid
+  payment        Payment?      @relation(fields: [paymentId], references: [id])
+  /// Set once the shop has been paid out for this invoice (settled exactly once — atomic claim).
+  payoutId       String?       @db.Uuid
+  payout         Payout?       @relation(fields: [payoutId], references: [id], onDelete: Restrict)
+  /// Automatic payment reminders sent (claimed atomically → never duplicated across instances).
+  reminderCount  Int           @default(0)
+  lastReminderAt DateTime?
+  /// Halalas refunded to the customer's wallet so far (0 … total, DB CHECK).
+  refundedAmount Int           @default(0)
+
+  items              InvoiceItem[]
+  review             Review?
+  refunds            Refund[]
+  staffNotes         StaffNote[]
+  walletTransactions WalletTransaction[]
+
+  @@index([customerId, status])
+  @@index([shopId, status])
+  @@index([shopId, payoutId])
+  @@index([status, dueDate])
+}
+
+model InvoiceItem {
+  id        String  @id @default(uuid()) @db.Uuid
+  invoiceId String  @db.Uuid
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  name      String  @db.VarChar(80)
+  /// Unit price in halalas.
+  unitPrice Int
+  quantity  Int     @default(1)
+  /// unitPrice * quantity, computed by the server.
+  amount    Int
+  sortOrder Int     @default(0)
+
+  @@index([invoiceId])
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id             String        @id @default(uuid()) @db.Uuid
+  userId         String        @db.Uuid
+  user           User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  /// Client-supplied Idempotency-Key. Replays of the same key return the same payment.
+  idempotencyKey String        @db.Uuid
+  method         PaymentMethod
+  /// Halalas, taken from the invoices in the database.
+  amount         Int
+  status         PaymentStatus @default(PENDING)
+  transactionId  String?       @unique @db.VarChar(64)
+  failureReason  String?       @db.VarChar(100)
+  createdAt      DateTime      @default(now())
+  completedAt    DateTime?
+  /// Halalas taken from the customer's wallet for this payment (the rest is charged with `method`).
+  walletAmount   Int           @default(0)
+
+  invoices           Invoice[]
+  walletTransactions WalletTransaction[]
+
+  @@unique([userId, idempotencyKey])
+}
+
+// ───────────────────────────── Reviews & notifications ─────────────────────────────
+
+model Review {
+  id        String    @id @default(uuid()) @db.Uuid
+  shopId    String    @db.Uuid
+  shop      Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// A review must come from a paid invoice; one review per invoice.
+  invoiceId String    @unique @db.Uuid
+  invoice   Invoice   @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  rating    Int
+  text      String    @default("") @db.VarChar(500)
+  /// Hidden by moderation: not listed and excluded from the shop's rating aggregate.
+  hidden    Boolean   @default(false)
+  /// The shop owner's public answer (one per review, editable).
+  reply     String?   @db.VarChar(500)
+  repliedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  reports ReviewReport[]
+
+  @@index([shopId, createdAt])
+}
+
+enum ReportReason {
+  ABUSE
+  FAKE
+  COMPETITOR
+  OFF_TOPIC
+}
+
+enum ReportStatus {
+  OPEN
+  HIDDEN
+  KEPT
+}
+
+/// A user's report on a review. One report per user per review.
+model ReviewReport {
+  id          String       @id @default(uuid()) @db.Uuid
+  reviewId    String       @db.Uuid
+  review      Review       @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  reporterId  String       @db.Uuid
+  reporter    User         @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+  reason      ReportReason
+  note        String       @default("") @db.VarChar(300)
+  status      ReportStatus @default(OPEN)
+  handledById String?      @db.Uuid
+  handledBy   Staff?       @relation(fields: [handledById], references: [id], onDelete: SetNull)
+  handledAt   DateTime?
+  createdAt   DateTime     @default(now())
+
+  @@unique([reviewId, reporterId])
+  @@index([status, createdAt])
+}
+
+// ───────────────────────────── Payouts & platform settings ─────────────────────────────
+
+/// The shop's bank account for payouts. The IBAN is encrypted at rest (AES-256-GCM);
+/// only the last 4 digits are stored in clear for display.
+model ShopBankAccount {
+  shopId        String   @id @db.Uuid
+  shop          Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  bankName      String   @db.VarChar(60)
+  accountHolder String   @db.VarChar(80)
+  /// base64url(iv | ciphertext | tag). Never returned to the app.
+  ibanEncrypted String   @db.VarChar(200)
+  ibanLast4     String   @db.Char(4)
+  updatedAt     DateTime @updatedAt
+}
+
+/// One bank transfer to a shop, settling a set of paid invoices.
+model Payout {
+  id               String   @id @default(uuid()) @db.Uuid
+  /// Human reference, random ("PO-" + 12 digits) — never sequential.
+  reference        String   @unique @db.VarChar(20)
+  shopId           String   @db.Uuid
+  shop             Shop     @relation(fields: [shopId], references: [id], onDelete: Restrict)
+  /// Halalas. gross = Σ invoice totals, fee = commission at the rate in force, net = gross - fee.
+  gross            Int
+  fee              Int
+  net              Int
+  commissionBps    Int
+  invoiceCount     Int
+  /// Snapshot of where the money went.
+  bankName         String   @db.VarChar(60)
+  ibanLast4        String   @db.Char(4)
+  /// The bank's transfer reference, entered by finance.
+  transferRef      String   @db.VarChar(60)
+  note             String   @default("") @db.VarChar(300)
+  createdById      String?  @db.Uuid
+  createdBy        Staff?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt        DateTime @default(now())
+  /// Halalas deducted from this payout to recover refunds made after earlier payouts (already out of `net`).
+  recoveredRefunds Int      @default(0)
+
+  invoices            Invoice[]
+  recoveredRefundRows Refund[]  @relation("RefundRecovery")
+
+  @@index([shopId, createdAt])
+  @@index([createdAt])
+}
+
+/// Single row (id = "platform") of settings editable from the dashboard.
+model PlatformSettings {
+  id               String   @id @default("platform") @db.VarChar(16)
+  supportEmail     String   @default("") @db.VarChar(120)
+  supportPhone     String   @default("") @db.VarChar(20)
+  supportWhatsapp  String   @default("") @db.VarChar(20)
+  termsUrl         String   @default("") @db.VarChar(300)
+  privacyUrl       String   @default("") @db.VarChar(300)
+  /// Basis points. 250 = 2.5%.
+  commissionBps    Int      @default(250)
+  payoutCycle      String   @default("weekly") @db.VarChar(10)
+  /// Halalas.
+  minPayout        Int      @default(10000)
+  defaultDueDays   Int      @default(3)
+  overdueReminders Boolean  @default(true)
+  payApplePay      Boolean  @default(true)
+  payMada          Boolean  @default(true)
+  payCard          Boolean  @default(true)
+  payTabby         Boolean  @default(true)
+  /// OTP development mode: codes are printed in the server console instead of WhatsApp. Only honoured where the
+  /// environment allows mock providers (never in production unless ALLOW_MOCK_PROVIDERS=true).
+  otpDevMode       Boolean  @default(false)
+  updatedAt        DateTime @updatedAt
+  updatedById      String?  @db.Uuid
+}
+
+enum NotificationKind {
+  INVOICE
+  REMINDER
+  PAID
+  RATE
+  SHOP_REVIEW
+  /// Message sent by the Sanad team from the dashboard.
+  ANNOUNCEMENT
+  /// A payout was transferred to the shop.
+  PAYOUT
+  /// Money refunded to the customer's wallet.
+  REFUND
+  /// A note from the Sanad team about an invoice or a payout.
+  NOTE
+  /// To a shop owner: a customer reviewed the shop.
+  NEW_REVIEW
+  /// To a customer: the shop answered their review.
+  REVIEW_REPLY
+  /// To a shop owner: the Sanad team decided on an offer promotion request.
+  OFFER
+  /// Shop staff: an invitation to join a shop, or a change to the employee's access.
+  STAFF
+}
+
+model Notification {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @db.Uuid
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      NotificationKind
+  title     String           @db.VarChar(120)
+  body      String           @db.VarChar(300)
+  /// Navigation target, e.g. { "invoiceId": "..." } or { "shopId": "..." }.
+  target    Json?
+  /// Null = personal (customer mode). Set = about this shop: shown only in shop mode, to the owner and
+  /// to employees whose permissions cover it (each recipient gets their own row).
+  shopId    String?          @db.Uuid
+  shop      Shop?            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, shopId, createdAt])
+}
+
+// ───────────────────────────── Dashboard staff ─────────────────────────────
+// Staff are NOT app users: separate accounts, sessions and tokens (different JWT audience),
+// so an app token can never be used on the admin API and vice versa.
+
+enum StaffStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// A dashboard role and the sections it may access (e.g. ["overview","shops"]).
+model StaffRole {
+  id          String   @id @db.VarChar(32)
+  name        String   @db.VarChar(60)
+  permissions String[]
+  /// Built-in full-access role: cannot be edited or deleted.
+  locked      Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  staff Staff[]
+}
+
+model Staff {
+  id               String      @id @default(uuid()) @db.Uuid
+  email            String      @unique @db.VarChar(120)
+  name             String      @db.VarChar(60)
+  passwordHash     String
+  roleId           String      @db.VarChar(32)
+  role             StaffRole   @relation(fields: [roleId], references: [id])
+  status           StaffStatus @default(ACTIVE)
+  failedLoginCount Int         @default(0)
+  lockedUntil      DateTime?
+  lastActiveAt     DateTime?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  sessions       StaffSession[]
+  handledReports ReviewReport[]
+  payouts        Payout[]
+  auditLogs      AuditLog[]
+  campaigns      Campaign[]
+  policyPages    PolicyPage[]
+  refunds        Refund[]
+  staffNotes     StaffNote[]
+}
+
+model StaffSession {
+  id            String    @id @default(uuid()) @db.Uuid
+  staffId       String    @db.Uuid
+  staff         Staff     @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime  @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?   @db.VarChar(40)
+  userAgent     String?   @db.VarChar(200)
+  ip            String?   @db.VarChar(64)
+
+  refreshTokens StaffRefreshToken[]
+
+  @@index([staffId])
+}
+
+model StaffRefreshToken {
+  id        String       @id @default(uuid()) @db.Uuid
+  sessionId String       @db.Uuid
+  session   StaffSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  tokenHash String       @unique @db.Char(64)
+  createdAt DateTime     @default(now())
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  @@index([sessionId])
+}
+
+/// Append-only record of staff actions (logins, approvals, suspensions…).
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  staffId    String?  @db.Uuid
+  staff      Staff?   @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  action     String   @db.VarChar(60)
+  targetType String?  @db.VarChar(30)
+  targetId   String?  @db.VarChar(64)
+  /// Human-readable summary shown in the activity feed.
+  summary    String   @db.VarChar(300)
+  ip         String?  @db.VarChar(64)
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([staffId, createdAt])
+}
+
+// ───────────────────────────── Favorites, banners & campaigns ─────────────────────────────
+
+model Favorite {
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shopId    String   @db.Uuid
+  shop      Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([userId, shopId])
+  @@index([shopId])
+}
+
+/// Promotional banner on the app's home screen. The image is re-encoded server-side.
+model Banner {
+  id         String    @id @default(uuid()) @db.Uuid
+  title      String    @db.VarChar(80)
+  subtitle   String    @default("") @db.VarChar(160)
+  imageFile  String?   @unique @db.VarChar(60)
+  /// Optional tap target: a shop or a category (never a free URL → no open redirect / phishing).
+  shopId     String?   @db.Uuid
+  shop       Shop?     @relation(fields: [shopId], references: [id], onDelete: SetNull)
+  categoryId String?   @db.VarChar(32)
+  active     Boolean   @default(true)
+  startsAt   DateTime?
+  endsAt     DateTime?
+  sortOrder  Int       @default(0)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([active, sortOrder])
+}
+
+enum CampaignAudience {
+  ALL
+  CUSTOMERS
+  TRADERS
+}
+
+enum CampaignStatus {
+  SCHEDULED
+  SENDING
+  SENT
+  CANCELLED
+}
+
+/// An announcement sent from the dashboard to a whole audience (in-app notifications).
+model Campaign {
+  id          String           @id @default(uuid()) @db.Uuid
+  title       String           @db.VarChar(120)
+  body        String           @db.VarChar(300)
+  audience    CampaignAudience
+  status      CampaignStatus   @default(SCHEDULED)
+  scheduledAt DateTime
+  sentAt      DateTime?
+  recipients  Int              @default(0)
+  createdById String?          @db.Uuid
+  createdBy   Staff?           @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt   DateTime         @default(now())
+
+  @@index([status, scheduledAt])
+}
+
+/// A customer's saved car ("سياراتي"). Every query is scoped to the caller's userId (no IDOR).
+model Vehicle {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  make      String   @db.VarChar(40)
+  model     String   @db.VarChar(40)
+  year      Int
+  /// Saudi plate, normalised: "<letters> <digits>", e.g. "ABD 1234". Empty when not given.
+  plate     String   @default("") @db.VarChar(20)
+  color     String   @default("") @db.VarChar(30)
+  nickname  String   @default("") @db.VarChar(40)
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+enum PolicyKind {
+  TERMS
+  PRIVACY
+}
+
+/// Legal pages written by the admins in the dashboard and shown inside the app.
+/// The body is plain text (lines starting with "# " are headings, "- " are bullets): never HTML.
+model PolicyPage {
+  kind        PolicyKind @id
+  title       String     @db.VarChar(120)
+  body        String     @db.Text
+  /// Hidden from the app while false (the app then falls back to the external link, if any).
+  published   Boolean    @default(false)
+  updatedAt   DateTime   @updatedAt
+  updatedById String?    @db.Uuid
+  updatedBy   Staff?     @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+}
+
+enum WalletTxType {
+  /// Admin refund of a paid invoice (credit).
+  REFUND
+  /// Part or all of an invoice payment (debit).
+  PAYMENT
+  /// A wallet hold given back because the rest of the payment failed (credit).
+  PAYMENT_REVERSAL
+}
+
+/// Append-only wallet ledger. `amount` is signed (credit > 0, debit < 0); `balanceAfter` is the balance after it.
+model WalletTransaction {
+  id           String       @id @default(uuid()) @db.Uuid
+  userId       String       @db.Uuid
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  type         WalletTxType
+  amount       Int
+  balanceAfter Int
+  invoiceId    String?      @db.Uuid
+  invoice      Invoice?     @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  paymentId    String?      @db.Uuid
+  payment      Payment?     @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  refundId     String?      @unique @db.Uuid
+  refund       Refund?      @relation(fields: [refundId], references: [id], onDelete: Restrict)
+  createdAt    DateTime     @default(now())
+
+  @@index([userId, createdAt])
+}
+
+/// Money given back to a customer's wallet for a paid invoice (full or partial). Never deleted.
+model Refund {
+  id                  String             @id @default(uuid()) @db.Uuid
+  /// Human reference, random ("RF-" + 12 digits) — never sequential.
+  reference           String             @unique @db.VarChar(20)
+  invoiceId           String             @db.Uuid
+  invoice             Invoice            @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  customerId          String             @db.Uuid
+  customer            User               @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  shopId              String             @db.Uuid
+  shop                Shop               @relation(fields: [shopId], references: [id], onDelete: Restrict)
+  /// Halalas credited to the customer's wallet.
+  amount              Int
+  reason              String             @db.VarChar(300)
+  /// True when the shop had already been paid out for the invoice.
+  afterPayout         Boolean
+  /// How much of the refund the shop bears (chosen by staff): its full share, none, or a set amount.
+  deduction           RefundDeduction    @default(FULL)
+  /// Halalas the shop bears, recovered from its next payout (0 = the platform bears the whole refund).
+  shopDebt            Int                @default(0)
+  recoveredInPayoutId String?            @db.Uuid
+  recoveredInPayout   Payout?            @relation("RefundRecovery", fields: [recoveredInPayoutId], references: [id], onDelete: Restrict)
+  createdById         String?            @db.Uuid
+  createdBy           Staff?             @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt           DateTime           @default(now())
+  walletTransaction   WalletTransaction?
+
+  @@index([invoiceId])
+  @@index([shopId, recoveredInPayoutId])
+}
+
+/// A note written by staff about an invoice or a shop's dues. Optionally sent to the shop owner / customer.
+model StaffNote {
+  id               String   @id @default(uuid()) @db.Uuid
+  invoiceId        String?  @db.Uuid
+  invoice          Invoice? @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  shopId           String?  @db.Uuid
+  shop             Shop?    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  /// The customer the note is about / was sent to (invoice notes).
+  customerId       String?  @db.Uuid
+  customer         User?    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  body             String   @db.VarChar(1000)
+  notifiedShop     Boolean  @default(false)
+  notifiedCustomer Boolean  @default(false)
+  createdById      String?  @db.Uuid
+  createdBy        Staff?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt        DateTime @default(now())
+
+  @@index([invoiceId, createdAt])
+  @@index([shopId, createdAt])
+}
+
+// ───────────────────────────── Marketplace: shop offers (display only, no booking) ─────────────────────────────
+
+/// Whether an offer is shown in the app's promoted spots. Decided by staff only.
+enum OfferPromotion {
+  NONE
+  REQUESTED
+  APPROVED
+  REJECTED
+}
+
+/// Where staff chose to show a promoted offer.
+enum OfferPlacement {
+  HOME_BANNER
+  HOME_OFFERS
+}
+
+model Offer {
+  id              String          @id @default(uuid()) @db.Uuid
+  shopId          String          @db.Uuid
+  shop            Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  title           String          @db.VarChar(80)
+  photoFile       String?         @unique @db.VarChar(60)
+  /// 1..90.
+  discountPercent Int
+  /// Price after the discount, halalas.
+  price           Int
+  endsAt          DateTime
+  /// The owner can stop an offer before it ends.
+  active          Boolean         @default(true)
+  promotion       OfferPromotion  @default(NONE)
+  placement       OfferPlacement?
+  promotionNote   String?         @db.VarChar(300)
+  promotedAt      DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  @@index([shopId, active])
+  @@index([promotion, placement])
+}
+
+/// Who pays for a refund. FULL: the shop gives back its share (refund minus commission); NONE: the platform pays;
+/// CUSTOM: the shop gives back a set amount (0 … its share).
+enum RefundDeduction {
+  FULL
+  NONE
+  CUSTOM
+}
+
+// ───────────────────────────── Shop staff (employees of a shop) ─────────────────────────────
+// An employee signs in with their own (verified) Sanad account. The owner invites them by phone;
+// the invitation is matched to the account with that phone and must be accepted by the employee.
+// Access is checked from the DB on every request, so removing or suspending an employee is immediate.
+
+enum ShopMemberStatus {
+  /// Waiting for the employee to accept.
+  INVITED
+  ACTIVE
+  /// Temporarily blocked by the owner (keeps the employee's file and history).
+  SUSPENDED
+  /// Declined the invitation, left, or removed by the owner. Kept for the activity history.
+  REMOVED
+}
+
+/// Preset that fills the permissions; the stored `permissions` are what is enforced.
+enum ShopMemberRole {
+  SUPERVISOR
+  CASHIER
+  TECHNICIAN
+  CUSTOM
+}
+
+model ShopMember {
+  id          String           @id @default(uuid()) @db.Uuid
+  shopId      String           @db.Uuid
+  shop        Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  /// Invited phone (9 digits, starts with 5). The invitation is shown only to the account with this phone.
+  phone       String           @db.VarChar(9)
+  /// Set when the invitation is accepted.
+  userId      String?          @db.Uuid
+  user        User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  /// Name as written by the owner (the employee file).
+  name        String           @db.VarChar(60)
+  jobTitle    String           @default("") @db.VarChar(60)
+  role        ShopMemberRole
+  /// Shop permission keys (see ShopPermission in the API). Unknown keys are ignored.
+  permissions String[]
+  status      ShopMemberStatus @default(INVITED)
+  invitedAt   DateTime         @default(now())
+  joinedAt    DateTime?
+  endedAt     DateTime?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  activities ShopActivity[]
+  sessions   ShopSession[]
+
+  /// One row per phone per shop (re-inviting a removed employee reuses it).
+  @@unique([shopId, phone])
+  @@index([phone, status])
+  @@index([userId, status])
+}
+
+/// Append-only "who did what" in a shop (owner and employees).
+model ShopActivity {
+  id        String      @id @default(uuid()) @db.Uuid
+  shopId    String      @db.Uuid
+  shop      Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  actorId   String?     @db.Uuid
+  actor     User?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  /// Null = the owner.
+  memberId  String?     @db.Uuid
+  member    ShopMember? @relation(fields: [memberId], references: [id], onDelete: SetNull)
+  /// Snapshot of the actor's name (stays readable after the account is deleted).
+  actorName String      @db.VarChar(60)
+  /// e.g. "invoice.create", "booking.confirm".
+  action    String      @db.VarChar(40)
+  targetId  String?     @db.VarChar(64)
+  createdAt DateTime    @default(now())
+
+  @@index([shopId, createdAt])
+  @@index([memberId, createdAt])
+}
+
+enum ShopSessionKind {
+  OWNER
+  EMPLOYEE
+}
+
+/// "Shop mode" on one device: a separate login, with its own token audience, on top of a device
+/// session. Shop routes accept only these tokens. It dies with its device session (logout, password
+/// change, revoked device) and is checked in the DB on every request.
+///  - OWNER: created at sign-in with the password (business accounts), lasts as long as the device session.
+///  - EMPLOYEE: created after re-entering the password, lasts at most 12 hours, bound to one job.
+/// The kind is explicit (never inferred from a missing memberId), see the CHECK constraint.
+model ShopSession {
+  id            String          @id @default(uuid()) @db.Uuid
+  kind          ShopSessionKind
+  userId        String          @db.Uuid
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appSessionId  String          @db.Uuid
+  appSession    Session         @relation(fields: [appSessionId], references: [id], onDelete: Cascade)
+  memberId      String?         @db.Uuid
+  member        ShopMember?     @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  createdAt     DateTime        @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?         @db.VarChar(40)
+
+  @@index([appSessionId])
+  @@index([memberId])
+}
