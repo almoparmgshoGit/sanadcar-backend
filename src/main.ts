@@ -12,8 +12,6 @@ async function bootstrap() {
   const isProd = process.env.NODE_ENV === 'production';
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bodyParser: false,
-    // Keeps the exact request bytes (req.rawBody) for webhook signature checks (WhatsApp).
-    rawBody: true,
     logger: new ConsoleLogger({ json: isProd, colors: !isProd }),
   });
   const config = app.get(ConfigService<Env, true>);

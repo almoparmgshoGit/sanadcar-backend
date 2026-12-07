@@ -63,7 +63,8 @@ export const otpCodeSchema = z
   .string()
   .max(12)
   .transform((s) => normalizeDigits(s).trim())
-  .pipe(z.string().regex(/^\d{6}$/, 'must be 6 digits'));
+  // The length is set in the dashboard to match the SMS provider's template (4 by default).
+  .pipe(z.string().regex(/^\d{4,8}$/, 'must be 4 to 8 digits'));
 
 /** Password policy: 8–128 chars, letters and digits, not a common password, not the phone number. */
 const COMMON_PASSWORDS = new Set([

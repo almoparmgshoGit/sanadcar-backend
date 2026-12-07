@@ -7,7 +7,7 @@ import { clientMeta } from '../common/client-meta.js';
 import { CurrentShop, ShopAccess, type ShopActor } from '../common/auth/shop.js';
 import { uuidSchema } from '../common/validation.js';
 import { AuthService } from './auth.service.js';
-import type { WhatsappChallengeDto } from './whatsapp-otp.service.js';
+import type { OtpSentDto } from './sms-otp.service.js';
 import {
   changePasswordSchema,
   forgotPasswordSchema,
@@ -32,8 +32,8 @@ import {
 } from './auth.schemas.js';
 
 const MINUTE = 60_000;
-/** Reverse OTP: the app shows this challenge and the user sends it to us on WhatsApp. */
-const challenge = (dto: WhatsappChallengeDto) => ({ status: 'whatsapp_challenge' as const, ...dto });
+/** A code is on its way by SMS (same answer for every number). */
+const sent = (dto: OtpSentDto) => ({ status: 'otp_sent' as const, ...dto });
 
 /**
  * Per-IP rate limits here are a first layer; per-account limits (lockout, OTP quotas)
@@ -48,7 +48,7 @@ export class AuthController {
   @Post('register')
   @HttpCode(202)
   async register(@Body({ schema: registerSchema }) dto: RegisterDto) {
-    return challenge(await this.auth.register(dto));
+    return sent(await this.auth.register(dto));
   }
 
   @Public()
@@ -64,7 +64,7 @@ export class AuthController {
   @Post('otp/resend')
   @HttpCode(202)
   async resendOtp(@Body({ schema: resendOtpSchema }) dto: ResendOtpDto) {
-    return challenge(await this.auth.resendOtp(dto));
+    return sent(await this.auth.resendOtp(dto));
   }
 
   @Public()
@@ -130,7 +130,7 @@ export class AuthController {
   @Post('password/forgot')
   @HttpCode(202)
   async forgotPassword(@Body({ schema: forgotPasswordSchema }) dto: ForgotPasswordDto) {
-    return challenge(await this.auth.forgotPassword(dto.phone));
+    return sent(await this.auth.forgotPassword(dto.phone));
   }
 
   @Public()

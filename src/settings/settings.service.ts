@@ -1,8 +1,20 @@
 import { Injectable } from '@nestjs/common';
+import { FieldCryptoService } from '../common/crypto/field-crypto.service.js';
 import type { PaymentMethod, PlatformSettings } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 const SETTINGS_ID = 'platform';
+/** Bound as AAD: the encrypted key can't be copied into another column or row. */
+const SMS_KEY_CONTEXT = 'platform-settings:sms-api-key';
+
+/** Everything needed to send and check codes through the SMS provider. */
+export type SmsProviderConfig = { apiKey: string; templateId: number | null; codeLength: number };
+
+/** Dashboard change to the SMS provider. apiKey: a new key, null = remove it, undefined = keep it. */
+export type SmsProviderPatch = { apiKey?: string | null; templateId?: number | null; codeLength?: number };
+
+/** The settings row without secrets: what the dashboard may receive. */
+export type PublicSettings = Omit<PlatformSettings, 'smsApiKeyEnc'>;
 /** Short cache: settings are read on hot paths (payments, payouts) but change rarely. */
 const CACHE_MS = 30_000;
 
@@ -31,7 +43,10 @@ export type SettingsPatch = Partial<
 export class SettingsService {
   private cached: { value: PlatformSettings; at: number } | null = null;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly crypto: FieldCryptoService,
+  ) {}
 
   async get(): Promise<PlatformSettings> {
     if (this.cached && Date.now() - this.cached.at < CACHE_MS) return this.cached.value;
@@ -48,6 +63,38 @@ export class SettingsService {
     });
     this.cached = { value, at: Date.now() };
     return value;
+  }
+
+  /** The settings for the dashboard: the encrypted key is removed, never sent anywhere. */
+  async getPublic(): Promise<PublicSettings> {
+    const { smsApiKeyEnc: _secret, ...rest } = await this.get();
+    return rest;
+  }
+
+  /** Decrypted provider settings, or null when no key is set. Server-side use only. */
+  async smsProvider(): Promise<SmsProviderConfig | null> {
+    const s = await this.get();
+    if (!s.smsApiKeyEnc) return null;
+    return { apiKey: this.crypto.decrypt(s.smsApiKeyEnc, SMS_KEY_CONTEXT), templateId: s.smsTemplateId, codeLength: s.smsCodeLength };
+  }
+
+  async updateSmsProvider(patch: SmsProviderPatch, staffId: string): Promise<void> {
+    const keyData =
+      patch.apiKey === undefined
+        ? {}
+        : patch.apiKey === null
+          ? { smsApiKeyEnc: null, smsApiKeyLast4: null }
+          : { smsApiKeyEnc: this.crypto.encrypt(patch.apiKey, SMS_KEY_CONTEXT), smsApiKeyLast4: patch.apiKey.slice(-4) };
+    const value = await this.prisma.platformSettings.update({
+      where: { id: SETTINGS_ID },
+      data: {
+        ...keyData,
+        ...(patch.templateId !== undefined && { smsTemplateId: patch.templateId }),
+        ...(patch.codeLength !== undefined && { smsCodeLength: patch.codeLength }),
+        updatedById: staffId,
+      },
+    });
+    this.cached = { value, at: Date.now() };
   }
 
   async commissionBps() {

@@ -16,12 +16,14 @@ const STATUS_TEXT: Record<number, string> = {
   415: 'Unsupported Media Type',
   429: 'Too Many Requests',
   500: 'Internal Server Error',
+  503: 'Service Unavailable',
 };
 
 /**
  * Single error format for the whole API.
  *  - 4xx: the intended message only.
- *  - 5xx and anything unexpected: a generic message + requestId. Stack traces, SQL, Prisma
+ *  - 503: the intended message (thrown on purpose, e.g. the SMS provider is down; still logged).
+ *  - Other 5xx and anything unexpected: a generic message + requestId. Stack traces, SQL, Prisma
  *    details, file paths and library internals never reach the client (they go to server logs).
  */
 @Catch()
@@ -46,7 +48,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
   private toBody(exception: unknown, requestId?: string): ErrorBody {
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
-      if (status >= 500) return this.generic(requestId);
+      if (status >= 500 && status !== HttpStatus.SERVICE_UNAVAILABLE) return this.generic(requestId);
       const response = exception.getResponse();
       const message =
         typeof response === 'string'

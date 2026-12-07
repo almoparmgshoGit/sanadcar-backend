@@ -1,10 +1,9 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
-import { OtpService } from './otp.service.js';
 import { PasswordService } from './password.service.js';
 import { sha256, TokenService } from './token.service.js';
-import { WhatsappOtpService, type WhatsappChallengeDto } from './whatsapp-otp.service.js';
+import { SmsOtpService, type OtpSentDto } from './sms-otp.service.js';
 import type {
   ChangePasswordDto,
   LoginDto,
@@ -50,24 +49,22 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly tokens: TokenService,
     private readonly passwords: PasswordService,
-    private readonly otp: OtpService,
-    private readonly whatsappOtp: WhatsappOtpService,
+    private readonly otp: SmsOtpService,
   ) {}
 
   // ───────────── Registration ─────────────
 
   /**
-   * Starts (or restarts) a registration and returns a WhatsApp challenge (reverse OTP: the user sends
-   * it from this phone and gets the code back in that chat).
+   * Starts (or restarts) a registration and sends a code by SMS.
    * A phone number can only ever have ONE account (unique in the DB).
    * For a number that already has an account nothing is created or changed, but a code can still be
    * requested from that phone: after entering it, the phone's owner is told the number is already
    * registered. Someone who doesn't hold the phone gets exactly the same response as for a new
    * number, so the API can't be used to discover which numbers are registered (no enumeration).
    */
-  async register(dto: RegisterDto): Promise<WhatsappChallengeDto> {
+  async register(dto: RegisterDto): Promise<OtpSentDto> {
     await this.startRegistration(dto);
-    return this.whatsappOtp.createChallenge(dto.phone, 'REGISTER');
+    return this.otp.send(dto.phone, 'REGISTER');
   }
 
   private async startRegistration(dto: RegisterDto): Promise<void> {
@@ -134,11 +131,11 @@ export class AuthService {
   }
 
   /**
-   * A fresh WhatsApp challenge (the previous one stops working). Always answered the same way:
-   * whether a code is actually sent is decided when the message arrives from the phone itself.
+   * A fresh code (the previous one stops working). Always answered the same way, whether or not a
+   * code is actually sent (see SmsOtpService).
    */
-  resendOtp(dto: ResendOtpDto): Promise<WhatsappChallengeDto> {
-    return this.whatsappOtp.createChallenge(dto.phone, dto.purpose === 'register' ? 'REGISTER' : 'RESET_PASSWORD');
+  resendOtp(dto: ResendOtpDto): Promise<OtpSentDto> {
+    return this.otp.send(dto.phone, dto.purpose === 'register' ? 'REGISTER' : 'RESET_PASSWORD');
   }
 
   // ───────────── Login / sessions ─────────────
@@ -267,9 +264,9 @@ export class AuthService {
 
   // ───────────── Passwords ─────────────
 
-  /** Same answer for every number (no enumeration); the account is checked when the message arrives. */
-  forgotPassword(phone: string): Promise<WhatsappChallengeDto> {
-    return this.whatsappOtp.createChallenge(phone, 'RESET_PASSWORD');
+  /** Same answer for every number (no enumeration); a code is sent only to a verified account. */
+  forgotPassword(phone: string): Promise<OtpSentDto> {
+    return this.otp.send(phone, 'RESET_PASSWORD');
   }
 
   async verifyReset(dto: VerifyResetDto): Promise<{ resetToken: string; expiresIn: number }> {

@@ -15,10 +15,6 @@ const csv = z
       .filter(Boolean),
   );
 
-/** Empty string = not set. */
-const optional = <T extends z.ZodType<string>>(schema: T) =>
-  z.preprocess((v) => (v === '' ? undefined : v), schema.optional());
-
 /**
  * Every environment variable the API reads, validated once at startup.
  * The process refuses to boot on a missing or weak secret (no insecure defaults).
@@ -48,19 +44,7 @@ const envSchema = z
 
     UPLOAD_DIR: z.string().min(1).default('./uploads'),
 
-    /**
-     * WhatsApp Cloud API (Meta) for reverse OTP. All optional in development (use the dashboard's
-     * development mode instead); required in production unless ALLOW_MOCK_PROVIDERS=true.
-     */
-    WHATSAPP_PHONE_NUMBER_ID: optional(z.string().regex(/^\d{5,30}$/, 'must be the numeric phone number id')),
-    WHATSAPP_ACCESS_TOKEN: optional(z.string().min(20).max(1000)),
-    /** Meta app secret: verifies the X-Hub-Signature-256 of every webhook call. */
-    WHATSAPP_APP_SECRET: optional(z.string().min(16).max(200)),
-    /** Our own random string, typed into Meta's webhook setup (subscription handshake). */
-    WHATSAPP_VERIFY_TOKEN: optional(z.string().min(32, 'WHATSAPP_VERIFY_TOKEN must be at least 32 characters').max(200)),
-    /** Our WhatsApp number in international format without "+" (e.g. 9665XXXXXXXX), used in wa.me links. */
-    WHATSAPP_BUSINESS_NUMBER: optional(z.string().regex(/^[1-9]\d{7,14}$/, 'digits only, international format without +')),
-    WHATSAPP_GRAPH_VERSION: z.string().regex(/^v\d+\.\d+$/).default('v23.0'),
+    // The SMS OTP provider key (Authentica) is set from the dashboard and stored encrypted in the DB.
 
     PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
     ALLOW_MOCK_PROVIDERS: bool,
@@ -69,18 +53,6 @@ const envSchema = z
     if (env.NODE_ENV !== 'production') return;
     if (!env.ALLOW_MOCK_PROVIDERS && env.PAYMENT_PROVIDER === 'mock') {
       ctx.addIssue({ code: 'custom', message: 'Mock payment provider is not allowed in production (set a real provider)' });
-    }
-    const whatsapp = [
-      'WHATSAPP_PHONE_NUMBER_ID',
-      'WHATSAPP_ACCESS_TOKEN',
-      'WHATSAPP_APP_SECRET',
-      'WHATSAPP_VERIFY_TOKEN',
-      'WHATSAPP_BUSINESS_NUMBER',
-    ] as const;
-    if (!env.ALLOW_MOCK_PROVIDERS) {
-      for (const key of whatsapp) {
-        if (!env[key]) ctx.addIssue({ code: 'custom', path: [key], message: 'required in production (WhatsApp OTP)' });
-      }
     }
     if (env.CORS_ORIGINS.some((o) => o.startsWith('http://'))) {
       ctx.addIssue({ code: 'custom', message: 'CORS_ORIGINS must use https in production' });

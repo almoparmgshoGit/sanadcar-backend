@@ -89,6 +89,18 @@ const settingsSchema = z
   })
   .refine((v) => Object.keys(v).length > 0, 'nothing to update');
 
+const smsProviderSchema = z
+  .strictObject({
+    /** Write-only: a new key replaces the stored one. Printable ASCII, no spaces. */
+    apiKey: z.string().trim().min(10).max(500).regex(/^[\x21-\x7e]+$/, 'invalid key').optional(),
+    /** Removes the stored key (sending stops unless development mode is on). */
+    clearKey: z.literal(true).optional(),
+    templateId: z.number().int().positive().max(1_000_000).nullable().optional(),
+    codeLength: z.number().int().min(4).max(8).optional(),
+  })
+  .refine((v) => !(v.apiKey && v.clearKey), 'apiKey and clearKey together')
+  .refine((v) => Object.keys(v).length > 0, 'nothing to update');
+
 const recordPayoutSchema = z.strictObject({
   shopId: uuidSchema,
   /** The net amount (halalas) the staff member saw and is confirming. */
@@ -270,6 +282,22 @@ export class AdminManageController {
       },
       clientMeta(req).ip,
     );
+  }
+
+  @AdminAccess('settings')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Put('settings/sms-provider')
+  updateSmsProvider(@CurrentStaff() s: AuthStaff, @Body({ schema: smsProviderSchema }) dto: z.infer<typeof smsProviderSchema>, @Req() req: Request) {
+    const { clearKey, apiKey, ...rest } = dto;
+    return this.manage.updateSmsProvider(s, { ...rest, ...(clearKey ? { apiKey: null } : apiKey !== undefined && { apiKey }) }, clientMeta(req).ip);
+  }
+
+  @AdminAccess('settings')
+  @Throttle({ default: { limit: 6, ttl: 60_000 } })
+  @Post('settings/sms-provider/test')
+  @HttpCode(200)
+  testSmsProvider(@CurrentStaff() s: AuthStaff) {
+    return this.manage.testSmsProvider(s);
   }
 
   // ── Payouts ──

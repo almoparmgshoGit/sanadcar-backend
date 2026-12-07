@@ -34,7 +34,7 @@ const lastOtp = async (p) => {
   await sleep(300);
   const masked = `${p.slice(0, 2)}*****${p.slice(-2)}`;
   const lines = readFileSync(LOG, 'utf8').split('\n').filter((l) => l.includes(`OTP for ${masked}`));
-  return lines.at(-1)?.match(/: (\d{6})/)?.[1];
+  return lines.at(-1)?.match(/: (\d{4,8})/)?.[1];
 };
 
 async function registerUser(type, name) {
@@ -69,13 +69,8 @@ check('trader verified', !!trader.token);
 const dup = await api('POST', '/auth/register', {
   body: { accountType: 'individual', name: 'Attacker', phone: customer.phone, region: 'الرياض', governorate: 'الرياض', password: 'Hacker12345x' },
 });
-check('re-register existing phone: same 202 response', dup.status === 202 && dup.body.status === 'whatsapp_challenge');
+check('re-register existing phone: same 202 response', dup.status === 202 && dup.body.status === 'otp_sent');
 
-console.log('\n== WhatsApp webhook');
-const unsigned = await api('POST', '/whatsapp/webhook', { body: { entry: [] }, headers: { 'X-Hub-Signature-256': 'sha256=00' } });
-check('unsigned webhook rejected', unsigned.status === 403);
-const handshake = await api('GET', '/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=123');
-check('webhook handshake with a wrong token rejected', handshake.status === 403);
 const weak = await api('POST', '/auth/register', {
   body: { accountType: 'individual', name: 'X Y', phone: phone(), region: 'الرياض', governorate: 'الرياض', password: '12345678' },
 });

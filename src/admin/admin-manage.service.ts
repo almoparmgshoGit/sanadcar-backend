@@ -5,9 +5,8 @@ import { ADMIN_PERMISSIONS, type AdminPermission, type AuthStaff } from '../comm
 import { isUniqueViolation } from '../common/prisma-errors.js';
 import { withUniqueRetry } from '../common/random-codes.js';
 import { PasswordService } from '../auth/password.service.js';
-import { WhatsappClient } from '../auth/whatsapp.client.js';
-import { WhatsappOtpService } from '../auth/whatsapp-otp.service.js';
-import { SettingsService, type SettingsPatch } from '../settings/settings.service.js';
+import { SmsOtpService } from '../auth/sms-otp.service.js';
+import { SettingsService, type SettingsPatch, type SmsProviderPatch } from '../settings/settings.service.js';
 import { AuditService } from './audit.service.js';
 
 /** Random, non-guessable ids for records created from the dashboard (never sequential). */
@@ -40,8 +39,7 @@ export class AdminManageService {
     private readonly prisma: PrismaService,
     private readonly passwords: PasswordService,
     private readonly settings: SettingsService,
-    private readonly whatsapp: WhatsappClient,
-    private readonly whatsappOtp: WhatsappOtpService,
+    private readonly smsOtp: SmsOtpService,
     private readonly audit: AuditService,
   ) {}
 
@@ -294,17 +292,50 @@ export class AdminManageService {
   // ───────────── Settings ─────────────
 
   async getSettings() {
-    const { updatedById: _ignored, ...s } = await this.settings.get();
+    // getPublic() has no encrypted key; the provider fields are regrouped below.
+    const { updatedById: _ignored, smsApiKeyLast4, smsTemplateId, smsCodeLength, ...s } = await this.settings.getPublic();
     return {
       ...s,
       updatedAt: s.updatedAt.toISOString(),
-      // Read-only status for the "WhatsApp verification" section (no secrets).
-      whatsapp: {
-        configured: this.whatsapp.configured,
-        businessNumber: this.whatsapp.businessNumber ?? null,
-        devModeAllowed: this.whatsappOtp.devModeAllowed,
+      // "SMS verification" section. The key itself is never returned: only whether it is set and its last 4 characters.
+      sms: {
+        provider: 'authentica' as const,
+        configured: smsApiKeyLast4 !== null,
+        keyLast4: smsApiKeyLast4,
+        templateId: smsTemplateId,
+        codeLength: smsCodeLength,
+        devModeAllowed: this.smsOtp.devModeAllowed,
       },
     };
+  }
+
+  /**
+   * SMS provider key and template. System administrators only (the built-in locked role), on top of
+   * the "settings" permission: whoever holds this key can send messages billed to Sanad.
+   * The audit log records what changed, never the key.
+   */
+  async updateSmsProvider(actor: AuthStaff, patch: SmsProviderPatch, ip?: string) {
+    if (!(await this.isSuper(actor))) throw new ForbiddenException('Only a system administrator can change the SMS provider');
+    await this.settings.updateSmsProvider(patch, actor.id);
+    const changes = [
+      patch.apiKey === null ? 'حذف مفتاح الربط' : patch.apiKey !== undefined ? `مفتاح جديد ينتهي بـ ${patch.apiKey.slice(-4)}` : null,
+      patch.templateId !== undefined ? `القالب ${patch.templateId ?? 'الافتراضي'}` : null,
+      patch.codeLength !== undefined ? `طول الرمز ${patch.codeLength}` : null,
+    ].filter(Boolean);
+    await this.audit.log({
+      staffId: actor.id,
+      action: 'settings.sms_provider',
+      summary: `عدّل ربط رسائل التحقق (${changes.join('، ')})`.slice(0, 300),
+      targetType: 'settings',
+      ip,
+    });
+    return this.getSettings();
+  }
+
+  /** Checks the stored key against the provider (balance call). Sends nothing. */
+  async testSmsProvider(actor: AuthStaff) {
+    if (!(await this.isSuper(actor))) throw new ForbiddenException('Only a system administrator can test the SMS provider');
+    return this.smsOtp.testConnection();
   }
 
   async updateSettings(actor: AuthStaff, patch: SettingsPatch, ip?: string) {

@@ -107,16 +107,10 @@ TRUST_PROXY=loopback
 
 UPLOAD_DIR=${UPLOADS}
 
-# WhatsApp Cloud API (Meta). Webhook URL: https://${DOMAIN}/api/v1/whatsapp/webhook
-WHATSAPP_PHONE_NUMBER_ID=
-WHATSAPP_ACCESS_TOKEN=
-WHATSAPP_APP_SECRET=
-WHATSAPP_VERIFY_TOKEN=$(rand 36)
-WHATSAPP_BUSINESS_NUMBER=
-WHATSAPP_GRAPH_VERSION=v23.0
+# OTP by SMS (Authentica): set the API key from the dashboard (Settings → SMS verification).
 
-# The payment gateway is not integrated yet (mock only) and WhatsApp keys may be missing,
-# so production needs this until both are real. Set to false once they are.
+# The payment gateway is not integrated yet (mock only), so production needs this until it is.
+# Set to false once a real gateway is configured.
 PAYMENT_PROVIDER=mock
 ALLOW_MOCK_PROVIDERS=true
 
@@ -172,4 +166,4 @@ echo "Dashboard (Vercel) environment variables:"
 echo "  SANAD_API_URL=https://$DOMAIN/api/v1"
 echo "  SANAD_EDGE_SECRET=$EDGE_SECRET"
 echo
-echo "Next: edit $BACKEND_ENV (ADMIN_*, WhatsApp keys). Future updates: sanad-deploy"
+echo "Next: edit $BACKEND_ENV (ADMIN_*), then set the SMS key in the dashboard. Future updates: sanad-deploy"

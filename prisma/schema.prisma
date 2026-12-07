@@ -126,40 +126,16 @@ model OtpCode {
   id         String     @id @default(uuid()) @db.Uuid
   phone      String     @db.VarChar(9)
   purpose    OtpPurpose
-  /// HMAC-SHA256(pepper, phone|purpose|code). The code itself is never stored.
-  codeHash   String     @db.Char(64)
+  /// HMAC-SHA256(pepper, phone|purpose|code) for codes we generate (development mode). The code itself is
+  /// never stored. Null = the SMS provider (Authentica) generated, sent and verifies the code; this row
+  /// still enforces our cooldown, hourly cap, attempt limit, expiry and single use.
+  codeHash   String?    @db.Char(64)
   attempts   Int        @default(0)
   expiresAt  DateTime
   consumedAt DateTime?
   createdAt  DateTime   @default(now())
 
   @@index([phone, purpose, createdAt])
-}
-
-/// Reverse OTP over WhatsApp: the app receives a one-time token, the user sends it to our WhatsApp
-/// number from the phone it is bound to, and only then is an OTP issued and sent back in that chat.
-model WhatsappChallenge {
-  id        String     @id @default(uuid()) @db.Uuid
-  phone     String     @db.VarChar(9)
-  purpose   OtpPurpose
-  /// HMAC-SHA256(pepper, token). The token itself is never stored.
-  tokenHash String     @unique @db.Char(64)
-  expiresAt DateTime
-  usedAt    DateTime?
-  createdAt DateTime   @default(now())
-
-  @@index([phone, purpose, createdAt])
-}
-
-/// Inbound WhatsApp messages already handled (Meta retries webhooks) and per-sender reply limits.
-model WhatsappInbound {
-  /// Meta's message id (wamid…).
-  id        String   @id @db.VarChar(160)
-  /// Sender in international format without "+", e.g. 9665XXXXXXXX.
-  sender    String   @db.VarChar(20)
-  createdAt DateTime @default(now())
-
-  @@index([sender, createdAt])
 }
 
 enum ActionTokenPurpose {
@@ -541,9 +517,17 @@ model PlatformSettings {
   payMada          Boolean  @default(true)
   payCard          Boolean  @default(true)
   payTabby         Boolean  @default(true)
-  /// OTP development mode: codes are printed in the server console instead of WhatsApp. Only honoured where the
-  /// environment allows mock providers (never in production unless ALLOW_MOCK_PROVIDERS=true).
+  /// OTP development mode: codes are printed in the server console instead of being sent by SMS. Only honoured
+  /// where the environment allows mock providers (never in production unless ALLOW_MOCK_PROVIDERS=true).
   otpDevMode       Boolean  @default(false)
+  /// SMS OTP provider (Authentica). The API key is AES-256-GCM encrypted (DATA_ENCRYPTION_KEY) and never
+  /// returned by the API; only its last 4 characters are shown in the dashboard.
+  smsApiKeyEnc     String?  @db.Text
+  smsApiKeyLast4   String?  @db.VarChar(4)
+  /// Authentica message template (wording, sender name and code length are set there). Null = template 1.
+  smsTemplateId    Int?
+  /// Digits in the codes the template sends; the app shows this many boxes.
+  smsCodeLength    Int      @default(4)
   updatedAt        DateTime @updatedAt
   updatedById      String?  @db.Uuid
 }
