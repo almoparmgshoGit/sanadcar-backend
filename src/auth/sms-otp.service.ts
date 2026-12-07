@@ -96,6 +96,7 @@ export class SmsOtpService {
       return { ok: true, balance: await this.authentica.balance(provider.apiKey) };
     } catch (error) {
       const status = error instanceof AuthenticaError ? error.status : 0;
+      this.logger.warn(`Authentica connection test failed: ${error instanceof Error ? error.message : String(error)}`);
       return { ok: false, reason: status === 401 || status === 403 ? 'invalid_key' : 'unreachable' };
     }
   }

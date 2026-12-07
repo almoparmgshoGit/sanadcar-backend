@@ -71,7 +71,11 @@ export class AuthenticaClient {
         redirect: 'manual',
       });
     } catch (error) {
-      const reason = error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'network error';
+      const cause = (error as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+      const reason =
+        error instanceof Error && error.name === 'TimeoutError'
+          ? 'timeout after 10 s'
+          : `network error${typeof cause === 'string' ? ` (${cause})` : ''}`;
       throw new AuthenticaError(0, `${path}: ${reason}`);
     }
     const text = await response.text();
