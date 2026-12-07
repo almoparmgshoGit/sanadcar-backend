@@ -1,17 +1,46 @@
-import { Controller, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { CurrentUser } from '../common/auth/decorators.js';
 import type { AuthUser } from '../common/auth/auth-user.js';
 import { CurrentShop, ShopAccess, type ShopActor } from '../common/auth/shop.js';
 import { paginationSchema, uuidSchema } from '../common/validation.js';
 import { NotificationsService } from './notifications.service.js';
+import { PushService } from './push.service.js';
+import { EXPO_TOKEN } from './expo-push.client.js';
 
 const listSchema = z.strictObject(paginationSchema);
+
+const deviceSchema = z.strictObject({
+  token: z.string().max(200).regex(EXPO_TOKEN),
+  platform: z.enum(['ios', 'android']),
+});
 
 /** Personal notifications (customer mode, app token). Shop notifications never appear here. */
 @Controller('notifications')
 export class NotificationsController {
-  constructor(private readonly notifications: NotificationsService) {}
+  constructor(
+    private readonly notifications: NotificationsService,
+    private readonly push: PushService,
+  ) {}
+
+  /**
+   * This phone receives push notifications for the signed-in account (customer and shop ones),
+   * as long as the current session lasts. Called on every app start (refreshes the token).
+   */
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('devices')
+  @HttpCode(204)
+  async registerDevice(@CurrentUser() user: AuthUser, @Body({ schema: deviceSchema }) body: z.infer<typeof deviceSchema>) {
+    await this.push.register(user.id, user.sessionId, body.token, body.platform);
+  }
+
+  /** Stop pushes to this phone (only the caller's own session; no id → no IDOR). */
+  @Delete('devices/current')
+  @HttpCode(204)
+  async unregisterDevice(@CurrentUser() user: AuthUser) {
+    await this.push.unregister(user.sessionId);
+  }
 
   @Get()
   list(@CurrentUser() user: AuthUser, @Query({ schema: listSchema }) q: z.infer<typeof listSchema>) {

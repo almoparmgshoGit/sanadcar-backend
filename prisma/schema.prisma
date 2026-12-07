@@ -80,6 +80,7 @@ model User {
   shopMemberships    ShopMember[]
   shopSessions       ShopSession[]
   shopActivities     ShopActivity[]
+  pushDevices        PushDevice[]
 }
 
 /// One login on one device. Groups a chain (family) of rotated refresh tokens.
@@ -99,6 +100,7 @@ model Session {
 
   refreshTokens RefreshToken[]
   shopSessions  ShopSession[]
+  pushDevices   PushDevice[]
 
   @@index([userId])
 }
@@ -337,6 +339,9 @@ model Invoice {
   lastReminderAt DateTime?
   /// Halalas refunded to the customer's wallet so far (0 … total, DB CHECK).
   refundedAmount Int           @default(0)
+  /// Client-supplied Idempotency-Key of the create request (unique per shop): a retry with the
+  /// same key returns this invoice instead of billing the customer twice. Null for older clients.
+  idempotencyKey String?       @db.Uuid
 
   items              InvoiceItem[]
   review             Review?
@@ -348,6 +353,7 @@ model Invoice {
   @@index([shopId, status])
   @@index([shopId, payoutId])
   @@index([status, dueDate])
+  @@unique([shopId, idempotencyKey])
 }
 
 model InvoiceItem {
@@ -570,10 +576,33 @@ model Notification {
   shopId    String?          @db.Uuid
   shop      Shop?            @relation(fields: [shopId], references: [id], onDelete: Cascade)
   readAt    DateTime?
+  /// Push outbox: null = not yet handed to the push sender. Set when claimed (sent, skipped or too old).
+  pushedAt  DateTime?
   createdAt DateTime         @default(now())
 
   @@index([userId, createdAt])
   @@index([userId, shopId, createdAt])
+  @@index([pushedAt, createdAt])
+}
+
+/// A phone that receives push notifications (Expo push token), bound to ONE login session:
+/// logging out, revoking or expiring the session stops pushes to it, and another account
+/// registering the same token takes it over (a shared phone never gets the previous user's pushes).
+model PushDevice {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId  String   @db.Uuid
+  session    Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  /// ExponentPushToken[...]; unique = one owner per phone.
+  token      String   @unique @db.VarChar(200)
+  /// "ios" | "android"
+  platform   String   @db.VarChar(10)
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([sessionId])
 }
 
 // ───────────────────────────── Dashboard staff ─────────────────────────────
