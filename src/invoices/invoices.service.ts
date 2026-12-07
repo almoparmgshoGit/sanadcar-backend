@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import type { InvoiceStatus, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VAT_BASIS_POINTS } from '../common/constants.js';
@@ -8,7 +14,10 @@ import { newInvoiceNumber, withUniqueRetry } from '../common/random-codes.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
 import { FileStorageService } from '../files/file-storage.service.js';
 import { SHOP_COVER_PHOTO, withShopCover } from '../common/shop-cover.js';
-import type { CreateInvoiceDto, ListInvoicesQuery } from './invoices.schemas.js';
+import type {
+  CreateInvoiceDto,
+  ListInvoicesQuery,
+} from './invoices.schemas.js';
 
 const MAX_INVOICE_SUBTOTAL = 100_000_000; // 1,000,000 SAR in halalas
 
@@ -27,18 +36,27 @@ const INVOICE_SELECT = {
   paidAt: true,
   cancelledAt: true,
   lastReminderAt: true,
-  shop: { select: { id: true, name: true, vatNumber: true, photos: SHOP_COVER_PHOTO } },
-  items: { orderBy: { sortOrder: 'asc' }, select: { name: true, unitPrice: true, quantity: true, amount: true } },
+  shop: {
+    select: { id: true, name: true, vatNumber: true, photos: SHOP_COVER_PHOTO },
+  },
+  items: {
+    orderBy: { sortOrder: 'asc' },
+    select: { name: true, unitPrice: true, quantity: true, amount: true },
+  },
   payment: { select: { method: true, transactionId: true } },
   refundedAmount: true,
-  refunds: { orderBy: { createdAt: 'asc' }, select: { amount: true, reason: true, shopDebt: true, createdAt: true } },
+  refunds: {
+    orderBy: { createdAt: 'asc' },
+    select: { amount: true, reason: true, shopDebt: true, createdAt: true },
+  },
 } satisfies Prisma.InvoiceSelect;
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ select: typeof INVOICE_SELECT }>;
 
 /** Client-facing status. "overdue" is derived from the due date, never stored or client-settable. */
 function displayStatus(row: { status: InvoiceStatus; dueDate: Date }) {
-  if (row.status === 'UNPAID') return row.dueDate < new Date() ? 'overdue' : 'unpaid';
+  if (row.status === 'UNPAID')
+    return row.dueDate < new Date() ? 'overdue' : 'unpaid';
   if (row.status === 'PAID_CASH') return 'paid';
   return row.status.toLowerCase() as 'processing' | 'paid' | 'cancelled';
 }
@@ -53,7 +71,10 @@ const MANUAL_REMINDER_GAP_MS = 24 * 60 * 60 * 1000;
  * Refunds (to the customer's wallet) are summarised in `refund`; the shop's own deduction is only
  * included for the shop owner (`forShop`), never for the customer.
  */
-const toInvoice = <T extends InvoiceRow>({ carPhotoFile, refundedAmount, refunds, ...row }: T, forShop = false) => ({
+const toInvoice = <T extends InvoiceRow>(
+  { carPhotoFile, refundedAmount, refunds, ...row }: T,
+  forShop = false,
+) => ({
   ...row,
   shop: withShopCover(row.shop),
   hasCarPhoto: carPhotoFile !== null,
@@ -65,13 +86,21 @@ const toInvoice = <T extends InvoiceRow>({ carPhotoFile, refundedAmount, refunds
           /** Halalas refunded to the customer's wallet so far. */
           amount: refundedAmount,
           full: refundedAmount >= row.total,
-          items: refunds.map((r) => ({ amount: r.amount, reason: r.reason, createdAt: r.createdAt })),
-          ...(forShop && { shopDeduction: refunds.reduce((sum, r) => sum + r.shopDebt, 0) }),
+          items: refunds.map((r) => ({
+            amount: r.amount,
+            reason: r.reason,
+            createdAt: r.createdAt,
+          })),
+          ...(forShop && {
+            shopDeduction: refunds.reduce((sum, r) => sum + r.shopDebt, 0),
+          }),
         }
       : null,
 });
 
-function statusFilter(status: ListInvoicesQuery['status']): Prisma.InvoiceWhereInput {
+function statusFilter(
+  status: ListInvoicesQuery['status'],
+): Prisma.InvoiceWhereInput {
   switch (status) {
     case 'due':
       return { status: { in: ['UNPAID', 'PROCESSING'] } };
@@ -100,7 +129,10 @@ export class InvoicesService {
 
   /** customerId in the WHERE clause → another user's invoice is a 404 (no IDOR/BOLA). */
   async getForCustomer(customerId: string, id: string) {
-    const row = await this.prisma.invoice.findFirst({ where: { id, customerId }, select: INVOICE_SELECT });
+    const row = await this.prisma.invoice.findFirst({
+      where: { id, customerId },
+      select: INVOICE_SELECT,
+    });
     if (!row) throw new NotFoundException('Invoice not found');
     return toInvoice(row);
   }
@@ -116,16 +148,50 @@ export class InvoicesService {
     const now = new Date();
     // Month boundaries in Saudi time (UTC+3, no DST).
     const riyadh = new Date(now.getTime() + 3 * 3600_000);
-    const monthStart = new Date(Date.UTC(riyadh.getUTCFullYear(), riyadh.getUTCMonth(), 1) - 3 * 3600_000);
-    const dayStart = new Date(Date.UTC(riyadh.getUTCFullYear(), riyadh.getUTCMonth(), riyadh.getUTCDate()) - 3 * 3600_000);
+    const monthStart = new Date(
+      Date.UTC(riyadh.getUTCFullYear(), riyadh.getUTCMonth(), 1) - 3 * 3600_000,
+    );
+    const dayStart = new Date(
+      Date.UTC(
+        riyadh.getUTCFullYear(),
+        riyadh.getUTCMonth(),
+        riyadh.getUTCDate(),
+      ) -
+        3 * 3600_000,
+    );
     const shop = { ownerId };
-    const [due, overdue, paidMonth, issuedMonth, paidToday] = await this.prisma.$transaction([
-      this.prisma.invoice.aggregate({ where: { shop, status: { in: ['UNPAID', 'PROCESSING'] } }, _sum: { total: true }, _count: true }),
-      this.prisma.invoice.count({ where: { shop, status: 'UNPAID', dueDate: { lt: now } } }),
-      this.prisma.invoice.aggregate({ where: { shop, status: { in: PAID_STATUSES }, paidAt: { gte: monthStart } }, _sum: { total: true }, _count: true }),
-      this.prisma.invoice.count({ where: { shop, issuedAt: { gte: monthStart } } }),
-      this.prisma.invoice.aggregate({ where: { shop, status: { in: PAID_STATUSES }, paidAt: { gte: dayStart } }, _sum: { total: true }, _count: true }),
-    ]);
+    const [due, overdue, paidMonth, issuedMonth, paidToday] =
+      await this.prisma.$transaction([
+        this.prisma.invoice.aggregate({
+          where: { shop, status: { in: ['UNPAID', 'PROCESSING'] } },
+          _sum: { total: true },
+          _count: true,
+        }),
+        this.prisma.invoice.count({
+          where: { shop, status: 'UNPAID', dueDate: { lt: now } },
+        }),
+        this.prisma.invoice.aggregate({
+          where: {
+            shop,
+            status: { in: PAID_STATUSES },
+            paidAt: { gte: monthStart },
+          },
+          _sum: { total: true },
+          _count: true,
+        }),
+        this.prisma.invoice.count({
+          where: { shop, issuedAt: { gte: monthStart } },
+        }),
+        this.prisma.invoice.aggregate({
+          where: {
+            shop,
+            status: { in: PAID_STATUSES },
+            paidAt: { gte: dayStart },
+          },
+          _sum: { total: true },
+          _count: true,
+        }),
+      ]);
     return {
       dueTotal: due._sum.total ?? 0,
       dueCount: due._count,
@@ -143,44 +209,66 @@ export class InvoicesService {
    * last invoice to them (never another shop's data). 404 when no active account has this number.
    */
   async lookupCustomer(ownerId: string, phone: string) {
-    const shop = await this.prisma.shop.findUnique({ where: { ownerId }, select: { id: true, status: true } });
-    if (!shop || shop.status !== 'APPROVED') throw new ForbiddenException('Only approved shops can issue invoices');
+    const shop = await this.prisma.shop.findUnique({
+      where: { ownerId },
+      select: { id: true, status: true },
+    });
+    if (!shop || shop.status !== 'APPROVED')
+      throw new ForbiddenException('Only approved shops can issue invoices');
     const customer = await this.prisma.user.findUnique({
       where: { phone },
       select: { id: true, name: true, status: true, phoneVerifiedAt: true },
     });
-    if (!customer || !customer.phoneVerifiedAt || customer.status !== 'ACTIVE' || customer.id === ownerId) {
-      throw new NotFoundException('No active customer account with this phone number');
+    if (
+      !customer ||
+      !customer.phoneVerifiedAt ||
+      customer.status !== 'ACTIVE' ||
+      customer.id === ownerId
+    ) {
+      throw new NotFoundException(
+        'No active customer account with this phone number',
+      );
     }
     const last = await this.prisma.invoice.findFirst({
       where: { shopId: shop.id, customerId: customer.id },
       orderBy: { issuedAt: 'desc' },
       select: { car: true, carColor: true },
     });
-    return { name: customer.name, lastCar: last?.car ?? null, lastCarColor: last?.carColor ?? null };
+    return {
+      name: customer.name,
+      lastCar: last?.car ?? null,
+      lastCarColor: last?.carColor ?? null,
+    };
   }
 
   async getForTrader(ownerId: string, id: string) {
     const row = await this.prisma.invoice.findFirst({
       where: { id, shop: { ownerId } },
-      select: { ...INVOICE_SELECT, customer: { select: { name: true, phone: true } } },
+      select: {
+        ...INVOICE_SELECT,
+        customer: { select: { name: true, phone: true } },
+      },
     });
     if (!row) throw new NotFoundException('Invoice not found');
     return toInvoice(row, true);
   }
 
-  async create(ownerId: string, dto: CreateInvoiceDto) {
-    const shop = await this.prisma.shop.findUnique({ where: { ownerId }, select: { id: true, name: true, status: true } });
-    if (!shop || shop.status !== 'APPROVED') throw new ForbiddenException('Only approved shops can issue invoices');
-
-    const customer = await this.prisma.user.findUnique({
-      where: { phone: dto.customerPhone },
-      select: { id: true, status: true, phoneVerifiedAt: true },
+  /**
+   * Issues an invoice. With an `idempotencyKey` (Idempotency-Key header), a retry of the same request
+   * (e.g. the response was lost on a weak connection) returns the first invoice: `replayed: true`,
+   * and the customer is neither billed nor notified twice.
+   */
+  async create(
+    ownerId: string,
+    dto: CreateInvoiceDto,
+    idempotencyKey?: string,
+  ) {
+    const shop = await this.prisma.shop.findUnique({
+      where: { ownerId },
+      select: { id: true, name: true, status: true },
     });
-    if (!customer || !customer.phoneVerifiedAt || customer.status !== 'ACTIVE') {
-      throw new NotFoundException('No active customer account with this phone number');
-    }
-    if (customer.id === ownerId) throw new BadRequestException('You cannot invoice yourself');
+    if (!shop || shop.status !== 'APPROVED')
+      throw new ForbiddenException('Only approved shops can issue invoices');
 
     // All money math is integer halalas on the server.
     const items = dto.items.map((item, i) => ({
@@ -191,41 +279,104 @@ export class InvoicesService {
       sortOrder: i,
     }));
     const subtotal = items.reduce((sum, item) => sum + item.amount, 0);
-    if (subtotal <= 0 || subtotal > MAX_INVOICE_SUBTOTAL) throw new BadRequestException('Invoice total is out of range');
+    if (subtotal <= 0 || subtotal > MAX_INVOICE_SUBTOTAL)
+      throw new BadRequestException('Invoice total is out of range');
     const vat = Math.round((subtotal * VAT_BASIS_POINTS) / 10_000);
     const total = subtotal + vat;
 
-    // Random, non-sequential number (unguessable; leaks no volume). Retried on the rare collision.
-    const invoice = await withUniqueRetry(() => this.prisma.$transaction(async (tx) => {
-      const number = newInvoiceNumber();
-      const created = await tx.invoice.create({
-        data: {
-          number,
-          shopId: shop.id,
-          customerId: customer.id,
-          car: dto.car,
-          carColor: dto.carColor ?? null,
-          dueDate: dto.dueDate,
-          subtotal,
-          vat,
-          total,
-          items: { create: items },
+    const replay = async () => {
+      if (!idempotencyKey) return null;
+      const previous = await this.prisma.invoice.findUnique({
+        where: { shopId_idempotencyKey: { shopId: shop.id, idempotencyKey } },
+        select: {
+          id: true,
+          total: true,
+          customer: { select: { phone: true } },
         },
-        select: { id: true },
       });
-      await this.notifications.create(
-        customer.id,
-        {
-          kind: 'INVOICE',
-          title: `فاتورة جديدة من ${shop.name}`,
-          body: `${(total / 100).toFixed(2)} ر.س · ${number}`,
-          target: { invoiceId: created.id },
-        },
-        tx,
+      if (!previous) return null;
+      // A reused key must describe the same invoice; otherwise it's a client bug, never a silent success.
+      if (
+        previous.customer.phone !== dto.customerPhone ||
+        previous.total !== total
+      ) {
+        throw new ConflictException(
+          'Idempotency-Key was already used for a different invoice',
+        );
+      }
+      return {
+        invoice: await this.getForTrader(ownerId, previous.id),
+        replayed: true as const,
+      };
+    };
+    const previous = await replay();
+    if (previous) return previous;
+
+    const customer = await this.prisma.user.findUnique({
+      where: { phone: dto.customerPhone },
+      select: { id: true, status: true, phoneVerifiedAt: true },
+    });
+    if (
+      !customer ||
+      !customer.phoneVerifiedAt ||
+      customer.status !== 'ACTIVE'
+    ) {
+      throw new NotFoundException(
+        'No active customer account with this phone number',
       );
-      return created;
-    }), isUniqueViolation);
-    return this.getForTrader(ownerId, invoice.id);
+    }
+    if (customer.id === ownerId)
+      throw new BadRequestException('You cannot invoice yourself');
+
+    // Random, non-sequential number (unguessable; leaks no volume). Retried on the rare collision.
+    let invoice: { id: string };
+    try {
+      invoice = await withUniqueRetry(
+        () =>
+          this.prisma.$transaction(async (tx) => {
+            const number = newInvoiceNumber();
+            const created = await tx.invoice.create({
+              data: {
+                number,
+                shopId: shop.id,
+                customerId: customer.id,
+                car: dto.car,
+                carColor: dto.carColor ?? null,
+                dueDate: dto.dueDate,
+                subtotal,
+                vat,
+                total,
+                idempotencyKey: idempotencyKey ?? null,
+                items: { create: items },
+              },
+              select: { id: true },
+            });
+            await this.notifications.create(
+              customer.id,
+              {
+                kind: 'INVOICE',
+                title: `فاتورة جديدة من ${shop.name}`,
+                body: `${(total / 100).toFixed(2)} ر.س · ${number}`,
+                target: { invoiceId: created.id },
+              },
+              tx,
+            );
+            return created;
+          }),
+        isUniqueViolation,
+      );
+    } catch (error) {
+      // The same key sent twice at once: the loser returns the winner's invoice.
+      if (isUniqueViolation(error)) {
+        const winner = await replay();
+        if (winner) return winner;
+      }
+      throw error;
+    }
+    return {
+      invoice: await this.getForTrader(ownerId, invoice.id),
+      replayed: false as const,
+    };
   }
 
   /** Only an UNPAID invoice can be cancelled — atomic, so it can't race a payment in flight. */
@@ -235,7 +386,9 @@ export class InvoicesService {
       data: { status: 'CANCELLED', cancelledAt: new Date() },
     });
     if (updated.count !== 1) {
-      const exists = await this.prisma.invoice.count({ where: { id, shop: { ownerId } } });
+      const exists = await this.prisma.invoice.count({
+        where: { id, shop: { ownerId } },
+      });
       if (!exists) throw new NotFoundException('Invoice not found');
       throw new ConflictException('Only unpaid invoices can be cancelled');
     }
@@ -255,10 +408,18 @@ export class InvoicesService {
       });
       const row = await tx.invoice.findFirst({
         where: { id, shop: { ownerId } },
-        select: { number: true, total: true, customerId: true, shop: { select: { name: true } } },
+        select: {
+          number: true,
+          total: true,
+          customerId: true,
+          shop: { select: { name: true } },
+        },
       });
       if (!row) throw new NotFoundException('Invoice not found');
-      if (count !== 1) throw new ConflictException('Only unpaid invoices can be marked as paid');
+      if (count !== 1)
+        throw new ConflictException(
+          'Only unpaid invoices can be marked as paid',
+        );
       await this.notifications.create(
         row.customerId,
         {
@@ -292,12 +453,20 @@ export class InvoicesService {
       });
       const row = await tx.invoice.findFirst({
         where: { id, shop: { ownerId } },
-        select: { number: true, total: true, status: true, customerId: true, shop: { select: { name: true } } },
+        select: {
+          number: true,
+          total: true,
+          status: true,
+          customerId: true,
+          shop: { select: { name: true } },
+        },
       });
       if (!row) throw new NotFoundException('Invoice not found');
       if (count !== 1) {
         throw new ConflictException(
-          row.status === 'UNPAID' ? 'A reminder was sent recently' : 'Only unpaid invoices can be reminded',
+          row.status === 'UNPAID'
+            ? 'A reminder was sent recently'
+            : 'Only unpaid invoices can be reminded',
         );
       }
       await this.notifications.create(
@@ -324,7 +493,8 @@ export class InvoicesService {
       select: { status: true, carPhotoFile: true },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
-    if (invoice.status !== 'UNPAID' || invoice.carPhotoFile) throw new ConflictException('A car photo can no longer be added');
+    if (invoice.status !== 'UNPAID' || invoice.carPhotoFile)
+      throw new ConflictException('A car photo can no longer be added');
 
     const stored = await this.files.saveImage(file);
     let claimed: number;
@@ -346,21 +516,38 @@ export class InvoicesService {
 
   /** Path of the car photo. `where` scopes it to the invoice's customer or shop owner (404 otherwise). */
   async carPhotoPath(where: Prisma.InvoiceWhereInput) {
-    const row = await this.prisma.invoice.findFirst({ where, select: { carPhotoFile: true } });
+    const row = await this.prisma.invoice.findFirst({
+      where,
+      select: { carPhotoFile: true },
+    });
     if (!row?.carPhotoFile) throw new NotFoundException('Photo not found');
     return this.files.pathFor(row.carPhotoFile);
   }
 
   // ───────────── Internals ─────────────
 
-  private async list(where: Prisma.InvoiceWhereInput, q: ListInvoicesQuery, withCustomer = false) {
+  private async list(
+    where: Prisma.InvoiceWhereInput,
+    q: ListInvoicesQuery,
+    withCustomer = false,
+  ) {
     const select = withCustomer
       ? { ...INVOICE_SELECT, customer: { select: { name: true, phone: true } } }
       : INVOICE_SELECT;
     const [rows, total] = await this.prisma.$transaction([
-      this.prisma.invoice.findMany({ where, orderBy: { issuedAt: 'desc' }, ...paginate(q.page, q.limit), select }),
+      this.prisma.invoice.findMany({
+        where,
+        orderBy: { issuedAt: 'desc' },
+        ...paginate(q.page, q.limit),
+        select,
+      }),
       this.prisma.invoice.count({ where }),
     ]);
-    return { items: rows.map((r) => toInvoice(r, withCustomer)), page: q.page, limit: q.limit, total };
+    return {
+      items: rows.map((r) => toInvoice(r, withCustomer)),
+      page: q.page,
+      limit: q.limit,
+      total,
+    };
   }
 }

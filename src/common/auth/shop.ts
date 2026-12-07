@@ -1,4 +1,9 @@
-import { createParamDecorator, ExecutionContext, ForbiddenException, SetMetadata } from '@nestjs/common';
+import {
+  createParamDecorator,
+  ExecutionContext,
+  ForbiddenException,
+  SetMetadata,
+} from '@nestjs/common';
 import type { ShopMemberRole } from '../../generated/prisma/client.js';
 import type { AuthedRequest } from './decorators.js';
 
@@ -22,14 +27,18 @@ export const SHOP_PERMISSIONS = [
 export type ShopPermission = (typeof SHOP_PERMISSIONS)[number];
 
 /** Default permissions per preset role (the owner can then add or remove any of them). */
-export const SHOP_ROLE_PRESETS: Record<ShopMemberRole, readonly ShopPermission[]> = {
+export const SHOP_ROLE_PRESETS: Record<
+  ShopMemberRole,
+  readonly ShopPermission[]
+> = {
   SUPERVISOR: SHOP_PERMISSIONS,
   CASHIER: ['invoices.view', 'invoices.create', 'invoices.collect'],
   TECHNICIAN: ['invoices.view'],
   CUSTOM: [],
 };
 
-export const isShopPermission = (p: string): p is ShopPermission => (SHOP_PERMISSIONS as readonly string[]).includes(p);
+export const isShopPermission = (p: string): p is ShopPermission =>
+  (SHOP_PERMISSIONS as readonly string[]).includes(p);
 
 export const SHOP_ACCESS_KEY = 'shopAccess';
 
@@ -41,7 +50,8 @@ export const SHOP_ACCESS_KEY = 'shopAccess';
  * The shop always comes from the caller's account, never from the URL.
  */
 export type ShopAccessRule = ShopPermission | 'member' | 'owner';
-export const ShopAccess = (rule: ShopAccessRule) => SetMetadata(SHOP_ACCESS_KEY, rule);
+export const ShopAccess = (rule: ShopAccessRule) =>
+  SetMetadata(SHOP_ACCESS_KEY, rule);
 
 /** The caller acting for a shop. `ownerId` is what the shop services are keyed by. */
 export type ShopActor = {
@@ -57,14 +67,21 @@ export type ShopActor = {
   permissions: ShopPermission[];
 };
 
-export type ShopRequest = AuthedRequest & { shopActor?: ShopActor };
+export type ShopRequest = AuthedRequest & {
+  shopActor?: ShopActor;
+  /** Set by a handler whose request changed nothing (e.g. an idempotent replay): no activity entry. */
+  skipShopActivity?: boolean;
+};
 
-export const CurrentShop = createParamDecorator((_: unknown, ctx: ExecutionContext): ShopActor => {
-  const actor = ctx.switchToHttp().getRequest<ShopRequest>().shopActor;
-  if (!actor) throw new ForbiddenException();
-  return actor;
-});
+export const CurrentShop = createParamDecorator(
+  (_: unknown, ctx: ExecutionContext): ShopActor => {
+    const actor = ctx.switchToHttp().getRequest<ShopRequest>().shopActor;
+    if (!actor) throw new ForbiddenException();
+    return actor;
+  },
+);
 
 /** Marks a successful shop write for the "who did what" log (see ShopActivityInterceptor). */
 export const SHOP_ACTIVITY_KEY = 'shopActivity';
-export const ShopActivity = (action: string) => SetMetadata(SHOP_ACTIVITY_KEY, action);
+export const ShopActivity = (action: string) =>
+  SetMetadata(SHOP_ACTIVITY_KEY, action);

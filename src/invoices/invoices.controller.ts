@@ -3,10 +3,12 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Param,
   Post,
   Query,
+  Req,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -28,7 +30,13 @@ import {
   type ListInvoicesQuery,
 } from './invoices.schemas.js';
 import { InvoicesService } from './invoices.service.js';
-import { CurrentShop, ShopAccess, ShopActivity, type ShopActor } from '../common/auth/shop.js';
+import {
+  CurrentShop,
+  ShopAccess,
+  ShopActivity,
+  type ShopActor,
+  type ShopRequest,
+} from '../common/auth/shop.js';
 
 /** Private photo: only the invoice's customer or shop can load it, and it never sits in shared caches. */
 function sendCarPhoto(res: Response, path: string) {
@@ -44,7 +52,8 @@ function sendCarPhoto(res: Response, path: string) {
       },
     },
     (err) => {
-      if (err && !res.headersSent) res.status(404).json({ statusCode: 404, message: 'Not Found' });
+      if (err && !res.headersSent)
+        res.status(404).json({ statusCode: 404, message: 'Not Found' });
     },
   );
 }
@@ -55,18 +64,31 @@ export class InvoicesController {
   constructor(private readonly invoices: InvoicesService) {}
 
   @Get()
-  list(@CurrentUser() user: AuthUser, @Query({ schema: listInvoicesSchema }) q: ListInvoicesQuery) {
+  list(
+    @CurrentUser() user: AuthUser,
+    @Query({ schema: listInvoicesSchema }) q: ListInvoicesQuery,
+  ) {
     return this.invoices.listForCustomer(user.id, q);
   }
 
   @Get(':id')
-  get(@CurrentUser() user: AuthUser, @Param('id', { schema: uuidSchema }) id: string) {
+  get(
+    @CurrentUser() user: AuthUser,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
     return this.invoices.getForCustomer(user.id, id);
   }
 
   @Get(':id/car-photo')
-  async carPhoto(@CurrentUser() user: AuthUser, @Param('id', { schema: uuidSchema }) id: string, @Res() res: Response) {
-    sendCarPhoto(res, await this.invoices.carPhotoPath({ id, customerId: user.id }));
+  async carPhoto(
+    @CurrentUser() user: AuthUser,
+    @Param('id', { schema: uuidSchema }) id: string,
+    @Res() res: Response,
+  ) {
+    sendCarPhoto(
+      res,
+      await this.invoices.carPhotoPath({ id, customerId: user.id }),
+    );
   }
 }
 
@@ -77,7 +99,10 @@ export class TraderInvoicesController {
 
   @ShopAccess('invoices.view')
   @Get()
-  list(@CurrentShop() shop: ShopActor, @Query({ schema: listInvoicesSchema }) q: ListInvoicesQuery) {
+  list(
+    @CurrentShop() shop: ShopActor,
+    @Query({ schema: listInvoicesSchema }) q: ListInvoicesQuery,
+  ) {
     return this.invoices.listForTrader(shop.ownerId, q);
   }
 
@@ -85,7 +110,10 @@ export class TraderInvoicesController {
   @ShopAccess('invoices.create')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Get('customer')
-  customer(@CurrentShop() shop: ShopActor, @Query({ schema: customerLookupSchema }) q: CustomerLookupQuery) {
+  customer(
+    @CurrentShop() shop: ShopActor,
+    @Query({ schema: customerLookupSchema }) q: CustomerLookupQuery,
+  ) {
     return this.invoices.lookupCustomer(shop.ownerId, q.phone);
   }
 
@@ -98,7 +126,10 @@ export class TraderInvoicesController {
 
   @ShopAccess('invoices.view')
   @Get(':id')
-  get(@CurrentShop() shop: ShopActor, @Param('id', { schema: uuidSchema }) id: string) {
+  get(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
     return this.invoices.getForTrader(shop.ownerId, id);
   }
 
@@ -106,8 +137,28 @@ export class TraderInvoicesController {
   @ShopActivity('invoice.create')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Post()
-  create(@CurrentShop() shop: ShopActor, @Body({ schema: createInvoiceSchema }) dto: CreateInvoiceDto) {
-    return this.invoices.create(shop.ownerId, dto);
+  async create(
+    @CurrentShop() shop: ShopActor,
+    @Req() request: ShopRequest,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body({ schema: createInvoiceSchema }) dto: CreateInvoiceDto,
+  ) {
+    // Optional (older app versions send none); when sent it must be a UUID. A retry with the same key
+    // returns the first invoice, so a lost response never bills the customer twice.
+    let key: string | undefined;
+    if (idempotencyKey !== undefined) {
+      const parsed = uuidSchema.safeParse(idempotencyKey);
+      if (!parsed.success)
+        throw new BadRequestException('Idempotency-Key header must be a UUID');
+      key = parsed.data;
+    }
+    const { invoice, replayed } = await this.invoices.create(
+      shop.ownerId,
+      dto,
+      key,
+    );
+    if (replayed) request.skipShopActivity = true;
+    return invoice;
   }
 
   @ShopAccess('invoices.collect')
@@ -115,7 +166,10 @@ export class TraderInvoicesController {
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post(':id/remind')
   @HttpCode(200)
-  remind(@CurrentShop() shop: ShopActor, @Param('id', { schema: uuidSchema }) id: string) {
+  remind(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
     return this.invoices.remind(shop.ownerId, id);
   }
 
@@ -123,7 +177,10 @@ export class TraderInvoicesController {
   @ShopActivity('invoice.cash')
   @Post(':id/cash')
   @HttpCode(200)
-  markPaidInCash(@CurrentShop() shop: ShopActor, @Param('id', { schema: uuidSchema }) id: string) {
+  markPaidInCash(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
     return this.invoices.markPaidInCash(shop.ownerId, id);
   }
 
@@ -131,7 +188,10 @@ export class TraderInvoicesController {
   @ShopActivity('invoice.cancel')
   @Post(':id/cancel')
   @HttpCode(200)
-  cancel(@CurrentShop() shop: ShopActor, @Param('id', { schema: uuidSchema }) id: string) {
+  cancel(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
     return this.invoices.cancel(shop.ownerId, id);
   }
 
@@ -144,7 +204,13 @@ export class TraderInvoicesController {
   @UseInterceptors(
     FileInterceptor('photo', {
       storage: memoryStorage(),
-      limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 0, parts: 1, headerPairs: 20 },
+      limits: {
+        fileSize: MAX_UPLOAD_BYTES,
+        files: 1,
+        fields: 0,
+        parts: 1,
+        headerPairs: 20,
+      },
     }),
   )
   addCarPhoto(
@@ -152,13 +218,23 @@ export class TraderInvoicesController {
     @Param('id', { schema: uuidSchema }) id: string,
     @UploadedFile() file: Express.Multer.File | undefined,
   ) {
-    if (!file?.buffer) throw new BadRequestException('Field "photo" with an image file is required');
+    if (!file?.buffer)
+      throw new BadRequestException(
+        'Field "photo" with an image file is required',
+      );
     return this.invoices.setCarPhoto(shop.ownerId, id, file.buffer);
   }
 
   @ShopAccess('invoices.view')
   @Get(':id/car-photo')
-  async carPhoto(@CurrentShop() shop: ShopActor, @Param('id', { schema: uuidSchema }) id: string, @Res() res: Response) {
-    sendCarPhoto(res, await this.invoices.carPhotoPath({ id, shop: { ownerId: shop.ownerId } }));
+  async carPhoto(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+    @Res() res: Response,
+  ) {
+    sendCarPhoto(
+      res,
+      await this.invoices.carPhotoPath({ id, shop: { ownerId: shop.ownerId } }),
+    );
   }
 }
