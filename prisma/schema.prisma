@@ -313,8 +313,15 @@ model Invoice {
   number         String        @unique @db.VarChar(20)
   shopId         String        @db.Uuid
   shop           Shop          @relation(fields: [shopId], references: [id], onDelete: Restrict)
-  customerId     String        @db.Uuid
-  customer       User          @relation("CustomerInvoices", fields: [customerId], references: [id], onDelete: Restrict)
+  /// The registered customer. Null for a guest invoice (the phone has no Sanad Car account): then
+  /// `guestPhone` is set (DB CHECK), and the customer pays by cash or through a payment link.
+  customerId     String?       @db.Uuid
+  customer       User?         @relation("CustomerInvoices", fields: [customerId], references: [id], onDelete: Restrict)
+  /// Guest invoices only: the customer's mobile (9 digits, starts with 5) and optional name from the shop.
+  guestPhone     String?       @db.VarChar(9)
+  guestName      String?       @db.VarChar(60)
+  /// Guest invoices only: random secret (32 bytes, base64url) of the public payment link, created on demand.
+  payToken       String?       @unique @db.VarChar(64)
   car            String        @db.VarChar(80)
   /// One of CAR_COLORS (Arabic label), optional.
   carColor       String?       @db.VarChar(20)
@@ -324,6 +331,8 @@ model Invoice {
   /// All amounts in halalas, computed by the server from the items. Never accepted from clients.
   subtotal       Int
   vat            Int
+  /// VAT rate applied when the invoice was issued (basis points, 0 = no VAT). Fixed for the invoice's life.
+  vatBps         Int           @default(1500)
   total          Int
   dueDate        DateTime
   issuedAt       DateTime      @default(now())
@@ -379,9 +388,11 @@ enum PaymentStatus {
 
 model Payment {
   id             String        @id @default(uuid()) @db.Uuid
-  userId         String        @db.Uuid
-  user           User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  /// The paying customer. Null for a guest paying a guest invoice through its payment link.
+  userId         String?       @db.Uuid
+  user           User?         @relation(fields: [userId], references: [id], onDelete: Restrict)
   /// Client-supplied Idempotency-Key. Replays of the same key return the same payment.
+  /// Unique per user; guest payments (no user) are unique on the key alone (partial index in SQL).
   idempotencyKey String        @db.Uuid
   method         PaymentMethod
   /// Halalas, taken from the invoices in the database.
@@ -514,6 +525,10 @@ model PlatformSettings {
   privacyUrl       String   @default("") @db.VarChar(300)
   /// Basis points. 250 = 2.5%.
   commissionBps    Int      @default(250)
+  /// VAT added to new invoices. Off = invoices are issued without VAT.
+  vatEnabled       Boolean  @default(true)
+  /// VAT rate in basis points. 1500 = 15%.
+  vatBps           Int      @default(1500)
   payoutCycle      String   @default("weekly") @db.VarChar(10)
   /// Halalas.
   minPayout        Int      @default(10000)

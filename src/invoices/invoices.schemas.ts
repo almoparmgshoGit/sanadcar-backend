@@ -13,6 +13,13 @@ export const CAR_COLORS = ['أبيض', 'أسود', 'فضي', 'رمادي', 'أح
  */
 export const createInvoiceSchema = z.strictObject({
   customerPhone: phoneSchema,
+  /**
+   * The shop accepts invoicing a number with no Sanad Car account (a guest invoice: paid in cash or through
+   * a payment link). Without it such a number is refused (404), as older app versions expect.
+   */
+  allowGuest: z.boolean().optional(),
+  /** Guest invoices only: the customer's name as the shop knows it (shown on the payment page). */
+  customerName: safeText(2, 60).optional(),
   car: safeText(2, 80),
   carColor: z.enum(CAR_COLORS).optional(),
   dueDate: z.iso

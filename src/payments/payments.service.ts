@@ -7,6 +7,10 @@ import { WalletService } from '../wallet/wallet.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { PaymentGateway } from './payment-gateway.js';
+import { SHOP_COVER_PHOTO, withShopCover } from '../common/shop-cover.js';
+
+/** Online methods open to a guest (payment link): no wallet (no account), no Tabby (needs the customer's identity). */
+export type GuestPaymentMethod = Extract<PaymentMethod, 'APPLEPAY' | 'MADA' | 'CARD'>;
 
 /** A payment stuck in PENDING longer than this (e.g. crash mid-charge) releases its invoices. */
 const STALE_PENDING_MS = 15 * 60 * 1000;
@@ -124,6 +128,146 @@ export class PaymentsService {
     return this.get(userId, paymentId);
   }
 
+  // ───────────── Guest invoices: the public payment link ─────────────
+
+  /**
+   * What the payment page shows. The link's secret is the only credential, so this returns just the invoice
+   * (shop, items, amounts, status) and the name the shop typed — never the phone or anything else.
+   */
+  async guestInvoice(token: string) {
+    await this.releaseStaleGuestPayments(token);
+    const invoice = await this.prisma.invoice.findUnique({
+      where: { payToken: token },
+      select: {
+        number: true,
+        status: true,
+        car: true,
+        carColor: true,
+        subtotal: true,
+        vat: true,
+        vatBps: true,
+        total: true,
+        dueDate: true,
+        issuedAt: true,
+        paidAt: true,
+        guestName: true,
+        shop: { select: { id: true, name: true, photos: SHOP_COVER_PHOTO } },
+        items: { orderBy: { sortOrder: 'asc' }, select: { name: true, unitPrice: true, quantity: true, amount: true } },
+      },
+    });
+    if (!invoice) throw new NotFoundException('Payment link not found');
+    const { vatBps, guestName, shop, status, ...rest } = invoice;
+    const s = await this.settings.get();
+    return {
+      ...rest,
+      customerName: guestName,
+      vatPct: vatBps / 100,
+      shop: withShopCover(shop),
+      status:
+        status === 'UNPAID'
+          ? invoice.dueDate < new Date()
+            ? 'overdue'
+            : 'unpaid'
+          : status === 'PAID_CASH'
+            ? 'paid'
+            : status.toLowerCase(),
+      paidInCash: status === 'PAID_CASH',
+      /** Online methods a guest can use (no wallet: no account; no Tabby: it needs the customer's identity). */
+      paymentMethods: [s.payApplePay && 'applepay', s.payMada && 'mada', s.payCard && 'card'].filter(Boolean) as string[],
+    };
+  }
+
+  /**
+   * A guest pays the invoice behind a payment link. Same state machine as `pay` (atomic UNPAID → PROCESSING
+   * reservation, amount from the DB, Idempotency-Key replays), with no user and no wallet.
+   */
+  async payGuest(token: string, idempotencyKey: string, method: GuestPaymentMethod) {
+    const previous = await this.findGuestByKey(idempotencyKey);
+    if (previous) return this.replayGuest(previous, token);
+
+    if (!(await this.settings.isMethodEnabled(method))) throw new BadRequestException('This payment method is currently unavailable');
+    await this.releaseStaleGuestPayments(token);
+
+    let paymentId: string;
+    let amount: number;
+    try {
+      ({ paymentId, amount } = await this.prisma.$transaction(async (tx) => {
+        const invoice = await tx.invoice.findUnique({ where: { payToken: token }, select: { id: true, total: true } });
+        if (!invoice) throw new NotFoundException('Payment link not found');
+        const reserved = await tx.invoice.updateMany({
+          where: { id: invoice.id, payToken: token, customerId: null, status: 'UNPAID' },
+          data: { status: 'PROCESSING' },
+        });
+        if (reserved.count !== 1) throw new ConflictException('This invoice is not payable (already paid, in progress, or cancelled)');
+        const payment = await tx.payment.create({
+          data: { userId: null, idempotencyKey, method, amount: invoice.total, walletAmount: 0 },
+          select: { id: true },
+        });
+        await tx.invoice.update({ where: { id: invoice.id }, data: { paymentId: payment.id } });
+        return { paymentId: payment.id, amount: invoice.total };
+      }));
+    } catch (error) {
+      // Same Idempotency-Key sent twice concurrently: the loser returns the winner's result.
+      if (isUniqueViolation(error)) {
+        const winner = await this.findGuestByKey(idempotencyKey);
+        if (winner) return this.replayGuest(winner, token);
+      }
+      throw error;
+    }
+
+    let result: Awaited<ReturnType<PaymentGateway['charge']>>;
+    try {
+      result = await this.gateway.charge({ paymentId, amount, method });
+    } catch (error) {
+      this.logger.error(`Gateway error for payment ${paymentId}`, error instanceof Error ? error.stack : undefined);
+      result = { ok: false, reason: 'gateway_error' };
+    }
+    await this.finalize(paymentId, result);
+    const payment = await this.prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: PAYMENT_SELECT });
+    return this.toGuestResponse(payment);
+  }
+
+  private findGuestByKey(idempotencyKey: string) {
+    return this.prisma.payment.findFirst({
+      where: { userId: null, idempotencyKey },
+      select: { ...PAYMENT_SELECT, invoices: { select: { id: true, payToken: true } } },
+    });
+  }
+
+  /** A reused key must be for the same payment link; otherwise it's a client bug or an attack. */
+  private replayGuest(payment: NonNullable<Awaited<ReturnType<PaymentsService['findGuestByKey']>>>, token: string) {
+    if (!payment.invoices.some((i) => i.payToken === token)) {
+      throw new ConflictException('Idempotency-Key was already used for a different request');
+    }
+    return this.toGuestResponse(payment);
+  }
+
+  /** The guest learns the outcome only: no ids of other records. */
+  private toGuestResponse(payment: { status: string; method: string; amount: number; transactionId: string | null; failureReason: string | null; completedAt: Date | null }) {
+    return {
+      status: payment.status.toLowerCase(),
+      method: payment.method.toLowerCase(),
+      amount: payment.amount,
+      transactionId: payment.transactionId,
+      failureReason: payment.failureReason,
+      completedAt: payment.completedAt,
+    };
+  }
+
+  /** A guest payment stuck in PENDING (crash mid-charge) releases its invoice, like `releaseStalePayments`. */
+  private async releaseStaleGuestPayments(token: string) {
+    const stale = await this.prisma.payment.findMany({
+      where: {
+        userId: null,
+        status: 'PENDING',
+        createdAt: { lt: new Date(Date.now() - STALE_PENDING_MS) },
+        invoices: { some: { payToken: token } },
+      },
+      select: { id: true },
+    });
+    for (const p of stale) await this.finalize(p.id, { ok: false, reason: 'timeout' });
+  }
+
   async get(userId: string, paymentId: string) {
     const payment = await this.prisma.payment.findFirst({ where: { id: paymentId, userId }, select: PAYMENT_SELECT });
     if (!payment) throw new NotFoundException('Payment not found');
@@ -151,7 +295,7 @@ export class PaymentsService {
         });
         // Give back the wallet part taken when the payment started (exactly once: guarded by the PENDING move).
         const held = await tx.payment.findUniqueOrThrow({ where: { id: paymentId }, select: { userId: true, walletAmount: true } });
-        if (held.walletAmount > 0) {
+        if (held.userId && held.walletAmount > 0) {
           await this.wallet.apply(tx, held.userId, held.walletAmount, { type: 'PAYMENT_REVERSAL', paymentId });
         }
         return;
@@ -164,33 +308,41 @@ export class PaymentsService {
           userId: true,
           amount: true,
           user: { select: { name: true } },
-          invoices: { select: { id: true, number: true, total: true, shop: { select: { id: true, name: true, ownerId: true } } } },
+          invoices: {
+            select: { id: true, number: true, total: true, guestName: true, shop: { select: { id: true, name: true, ownerId: true } } },
+          },
         },
       });
-      await this.notifications.create(
-        payment.userId,
-        { kind: 'PAID', title: 'تم الدفع بنجاح', body: `${(payment.amount / 100).toFixed(2)} ر.س` },
-        tx,
-      );
+      if (payment.userId) {
+        await this.notifications.create(
+          payment.userId,
+          { kind: 'PAID', title: 'تم الدفع بنجاح', body: `${(payment.amount / 100).toFixed(2)} ر.س` },
+          tx,
+        );
+      }
       // The shop owner learns about each paid invoice (the trader's own invoice screen).
       for (const inv of payment.invoices) {
+        const payer = payment.user?.name ?? inv.guestName ?? 'العميل';
         await this.notifications.notifyShop(
           inv.shop.ownerId,
           'invoices.view',
           {
             kind: 'PAID',
             title: 'تم دفع فاتورة',
-            body: `دفع ${payment.user.name} الفاتورة ${inv.number} · ${(inv.total / 100).toFixed(2)} ر.س`,
+            body: `دفع ${payer} الفاتورة ${inv.number} · ${(inv.total / 100).toFixed(2)} ر.س`,
             target: { traderInvoiceId: inv.id },
           },
           tx,
           { preference: 'notifyPayments' },
         );
       }
+      // Guests have no account to rate with.
+      const { userId } = payment;
+      if (!userId) return;
       const shops = new Map(payment.invoices.map((i) => [i.shop.id, i.shop.name]));
       for (const [shopId, shopName] of shops) {
         await this.notifications.create(
-          payment.userId,
+          userId,
           { kind: 'RATE', title: 'قيّم تجربتك', body: `كيف كانت خدمة ${shopName}؟`, target: { shopId } },
           tx,
         );

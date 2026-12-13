@@ -58,8 +58,12 @@ const LIST_INVOICE_SELECT = {
   payoutId: true,
   shop: { select: { id: true, name: true } },
   customer: { select: { id: true, name: true } },
+  guestName: true,
   payment: { select: { method: true } },
 } satisfies Prisma.InvoiceSelect;
+
+/** A guest invoice's customer (no Sanad Car account) when the shop didn't type a name. */
+const GUEST_LABEL = 'عميل غير مسجّل';
 
 const toListInvoice = (r: Prisma.InvoiceGetPayload<{ select: typeof LIST_INVOICE_SELECT }>) => ({
   uuid: r.id,
@@ -76,8 +80,10 @@ const toListInvoice = (r: Prisma.InvoiceGetPayload<{ select: typeof LIST_INVOICE
   settled: r.payoutId !== null,
   shopId: r.shop.id,
   shop: r.shop.name,
-  customerId: r.customer.id,
-  customer: r.customer.name,
+  /** Null for a guest invoice (no account: no customer page). */
+  customerId: r.customer?.id ?? null,
+  customer: r.customer?.name ?? r.guestName ?? GUEST_LABEL,
+  guest: r.customer === null,
 });
 
 /** How many invoices a history modal returns (newest first). */
@@ -113,6 +119,7 @@ export class AdminFinanceService {
           carPhotoFile: true,
           subtotal: true,
           vat: true,
+          vatBps: true,
           total: true,
           refundedAmount: true,
           dueDate: true,
@@ -124,6 +131,8 @@ export class AdminFinanceService {
           items: { orderBy: { sortOrder: 'asc' }, select: { name: true, quantity: true, unitPrice: true, amount: true } },
           shop: { select: { id: true, name: true, phone: true, owner: { select: { name: true, phone: true } } } },
           customer: { select: { id: true, name: true, phone: true, walletBalance: true } },
+          guestPhone: true,
+          guestName: true,
           payment: { select: { method: true, transactionId: true, walletAmount: true, amount: true, createdAt: true, completedAt: true } },
           payout: { select: { id: true, reference: true, createdAt: true, commissionBps: true } },
           review: { select: { rating: true, text: true, reply: true, hidden: true } },
@@ -165,10 +174,12 @@ export class AdminFinanceService {
       amounts: {
         subtotal: sar(row.subtotal),
         vat: sar(row.vat),
+        vatPct: row.vatBps / 100,
         total: sar(row.total),
         refunded: sar(row.refundedAmount),
         /** Halalas: the most a new refund can be. */
-        refundableHalalas: row.status === 'PAID' ? remaining : 0,
+        // Refunds go to the customer's wallet: a guest (no account) is refunded outside the app.
+        refundableHalalas: row.status === 'PAID' && row.customer ? remaining : 0,
         /** Basis points used for this invoice's commission (to preview the shop's share of a refund). */
         commissionBps: rate,
         platformFee: sar(fee),
@@ -206,12 +217,22 @@ export class AdminFinanceService {
         owner: row.shop.owner.name,
         ownerPhone: formatPhone(row.shop.owner.phone),
       },
-      customer: {
-        id: row.customer.id,
-        name: row.customer.name,
-        phone: formatPhone(row.customer.phone),
-        wallet: sar(row.customer.walletBalance),
-      },
+      // A guest (no account) has no id or wallet: refunds can't go through the app.
+      customer: row.customer
+        ? {
+            id: row.customer.id,
+            name: row.customer.name,
+            phone: formatPhone(row.customer.phone),
+            wallet: sar(row.customer.walletBalance),
+            guest: false,
+          }
+        : {
+            id: null,
+            name: row.guestName ?? GUEST_LABEL,
+            phone: formatPhone(row.guestPhone ?? ''),
+            wallet: null,
+            guest: true,
+          },
       review: row.review
         ? { rating: row.review.rating, comment: row.review.text || null, reply: row.review.reply, hidden: row.review.hidden }
         : null,
@@ -259,11 +280,14 @@ export class AdminFinanceService {
       () =>
         this.prisma.$transaction(async (tx) => {
           const rows = await tx.$queryRaw<
-            { id: string; number: string; status: InvoiceStatus; total: number; refundedAmount: number; payoutId: string | null; customerId: string; shopId: string }[]
+            { id: string; number: string; status: InvoiceStatus; total: number; refundedAmount: number; payoutId: string | null; customerId: string | null; shopId: string }[]
           >`SELECT "id", "number", "status", "total", "refundedAmount", "payoutId", "customerId", "shopId"
             FROM "Invoice" WHERE "id" = ${invoiceId}::uuid FOR UPDATE`;
-          const inv = rows[0];
-          if (!inv) throw new NotFoundException('Invoice not found');
+          const row = rows[0];
+          if (!row) throw new NotFoundException('Invoice not found');
+          const { customerId } = row;
+          if (!customerId) throw new ConflictException('Guest invoices have no wallet: refund the customer outside the app');
+          const inv = { ...row, customerId };
           if (inv.status !== 'PAID') throw new ConflictException('Only invoices paid through the app can be refunded');
           const remaining = Number(inv.total) - Number(inv.refundedAmount);
           if (remaining <= 0) throw new ConflictException('This invoice is already fully refunded');
@@ -358,6 +382,8 @@ export class AdminFinanceService {
           select: { id: true, number: true, customerId: true, shop: { select: { id: true, name: true, ownerId: true } } },
         });
         if (!inv) throw new NotFoundException('Invoice not found');
+        // A guest invoice has no account to notify.
+        const toCustomer = notifyCustomer ? inv.customerId : null;
         const note = await tx.staffNote.create({
           data: {
             invoiceId: inv.id,
@@ -365,7 +391,7 @@ export class AdminFinanceService {
             customerId: inv.customerId,
             body,
             notifiedShop: notifyShop,
-            notifiedCustomer: notifyCustomer,
+            notifiedCustomer: toCustomer !== null,
             createdById: staff.id,
           },
           select: NOTE_SELECT,
@@ -378,9 +404,9 @@ export class AdminFinanceService {
             tx,
           );
         }
-        if (notifyCustomer) {
+        if (toCustomer) {
           await this.notifications.create(
-            inv.customerId,
+            toCustomer,
             { kind: 'NOTE', title: `ملاحظة حول فاتورتك من ${inv.shop.name}`, body, target: { invoiceId: inv.id } },
             tx,
           );

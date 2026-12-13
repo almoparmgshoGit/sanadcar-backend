@@ -76,6 +76,9 @@ const settingsSchema = z
     privacyUrl: httpsUrl.optional(),
     /** Percent with up to 2 decimals, stored as basis points. Hard cap 30%. */
     commissionPct: z.number().min(0).max(30).multipleOf(0.01).optional(),
+    vatEnabled: z.boolean().optional(),
+    /** Percent with up to 2 decimals, stored as basis points. */
+    vatPct: z.number().min(0).max(100).multipleOf(0.01).optional(),
     payoutCycle: z.enum(['weekly', 'biweekly', 'monthly']).optional(),
     /** SAR. */
     minPayout: z.number().min(0).max(100_000).multipleOf(0.01).optional(),
@@ -272,12 +275,13 @@ export class AdminManageController {
   @AdminAccess('settings')
   @Patch('settings')
   updateSettings(@CurrentStaff() s: AuthStaff, @Body({ schema: settingsSchema }) dto: z.infer<typeof settingsSchema>, @Req() req: Request) {
-    const { commissionPct, minPayout, ...rest } = dto;
+    const { commissionPct, vatPct, minPayout, ...rest } = dto;
     return this.manage.updateSettings(
       s,
       {
         ...rest,
         ...(commissionPct !== undefined && { commissionBps: Math.round(commissionPct * 100) }),
+        ...(vatPct !== undefined && { vatBps: Math.round(vatPct * 100) }),
         ...(minPayout !== undefined && { minPayout: Math.round(minPayout * 100) }),
       },
       clientMeta(req).ip,

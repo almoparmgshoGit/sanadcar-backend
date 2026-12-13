@@ -1,4 +1,11 @@
-import { randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
+
+/**
+ * Secret of a public payment link (guest invoices): 32 CSPRNG bytes, base64url (43 characters).
+ * Whoever holds the link can see and pay that one invoice, so it must be unguessable.
+ */
+export const newPayToken = () => randomBytes(32).toString('base64url');
+export const PAY_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 /**
  * Human-facing reference numbers (invoice numbers, payout references…).

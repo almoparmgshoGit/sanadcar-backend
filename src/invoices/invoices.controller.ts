@@ -161,6 +161,19 @@ export class TraderInvoicesController {
     return invoice;
   }
 
+  /** Guest invoices: the public payment link (created once, then the same link is returned). */
+  @ShopAccess('invoices.collect')
+  @ShopActivity('invoice.pay_link')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post(':id/pay-link')
+  @HttpCode(200)
+  payLink(
+    @CurrentShop() shop: ShopActor,
+    @Param('id', { schema: uuidSchema }) id: string,
+  ) {
+    return this.invoices.createPayLink(shop.ownerId, id);
+  }
+
   @ShopAccess('invoices.collect')
   @ShopActivity('invoice.remind')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })

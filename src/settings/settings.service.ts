@@ -27,6 +27,8 @@ export type SettingsPatch = Partial<
     | 'termsUrl'
     | 'privacyUrl'
     | 'commissionBps'
+    | 'vatEnabled'
+    | 'vatBps'
     | 'payoutCycle'
     | 'minPayout'
     | 'defaultDueDays'
@@ -101,6 +103,12 @@ export class SettingsService {
     return (await this.get()).commissionBps;
   }
 
+  /** VAT rate for new invoices, in basis points (0 when VAT is switched off). */
+  async vatBps() {
+    const s = await this.get();
+    return s.vatEnabled ? s.vatBps : 0;
+  }
+
   async isMethodEnabled(method: PaymentMethod) {
     const s = await this.get();
     // The wallet is internal balance, not a provider: always available.
@@ -121,6 +129,8 @@ export class SettingsService {
         s.payTabby && 'tabby',
       ].filter(Boolean) as string[],
       defaultDueDays: s.defaultDueDays,
+      /** VAT on new invoices: percent (0 = no VAT). Lets the app preview totals; the server is authoritative. */
+      vatPct: (s.vatEnabled ? s.vatBps : 0) / 100,
     };
   }
 }

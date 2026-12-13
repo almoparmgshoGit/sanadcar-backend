@@ -44,6 +44,9 @@ const envSchema = z
 
     UPLOAD_DIR: z.string().min(1).default('./uploads'),
 
+    /** The customer website (Next.js), e.g. https://sanadcar.sa. Payment links for guest invoices point to it. */
+    PUBLIC_WEB_URL: z.url({ protocol: /^https?$/ }).optional(),
+
     // The SMS OTP provider key (Authentica) is set from the dashboard and stored encrypted in the DB.
 
     PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
@@ -53,6 +56,9 @@ const envSchema = z
     if (env.NODE_ENV !== 'production') return;
     if (!env.ALLOW_MOCK_PROVIDERS && env.PAYMENT_PROVIDER === 'mock') {
       ctx.addIssue({ code: 'custom', message: 'Mock payment provider is not allowed in production (set a real provider)' });
+    }
+    if (env.PUBLIC_WEB_URL?.startsWith('http://')) {
+      ctx.addIssue({ code: 'custom', message: 'PUBLIC_WEB_URL must use https in production' });
     }
     if (env.CORS_ORIGINS.some((o) => o.startsWith('http://'))) {
       ctx.addIssue({ code: 'custom', message: 'CORS_ORIGINS must use https in production' });

@@ -4,13 +4,20 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import type { InvoiceStatus, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { VAT_BASIS_POINTS } from '../common/constants.js';
+import { SettingsService } from '../settings/settings.service.js';
 import { paginate } from '../common/validation.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
-import { newInvoiceNumber, withUniqueRetry } from '../common/random-codes.js';
+import { ConfigService } from '@nestjs/config';
+import type { Env } from '../config/env.js';
+import {
+  newInvoiceNumber,
+  newPayToken,
+  withUniqueRetry,
+} from '../common/random-codes.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
 import { FileStorageService } from '../files/file-storage.service.js';
 import { SHOP_COVER_PHOTO, withShopCover } from '../common/shop-cover.js';
@@ -30,6 +37,7 @@ const INVOICE_SELECT = {
   carPhotoFile: true,
   subtotal: true,
   vat: true,
+  vatBps: true,
   total: true,
   dueDate: true,
   issuedAt: true,
@@ -53,6 +61,22 @@ const INVOICE_SELECT = {
 
 type InvoiceRow = Prisma.InvoiceGetPayload<{ select: typeof INVOICE_SELECT }>;
 
+/** The shop's view adds who the invoice is for: a registered customer or a guest (no account). */
+const TRADER_INVOICE_SELECT = {
+  ...INVOICE_SELECT,
+  customer: { select: { name: true, phone: true } },
+  guestPhone: true,
+  guestName: true,
+  payToken: true,
+} satisfies Prisma.InvoiceSelect;
+
+type TraderInvoiceRow = Prisma.InvoiceGetPayload<{
+  select: typeof TRADER_INVOICE_SELECT;
+}>;
+
+/** Shown to the shop when it didn't type the guest's name. */
+const GUEST_LABEL = 'عميل غير مسجّل';
+
 /** Client-facing status. "overdue" is derived from the due date, never stored or client-settable. */
 function displayStatus(row: { status: InvoiceStatus; dueDate: Date }) {
   if (row.status === 'UNPAID')
@@ -72,10 +96,12 @@ const MANUAL_REMINDER_GAP_MS = 24 * 60 * 60 * 1000;
  * included for the shop owner (`forShop`), never for the customer.
  */
 const toInvoice = <T extends InvoiceRow>(
-  { carPhotoFile, refundedAmount, refunds, ...row }: T,
+  { carPhotoFile, refundedAmount, refunds, vatBps, ...row }: T,
   forShop = false,
 ) => ({
   ...row,
+  /** VAT rate the invoice was issued with, in percent (0 = no VAT). */
+  vatPct: vatBps / 100,
   shop: withShopCover(row.shop),
   hasCarPhoto: carPhotoFile !== null,
   paidInCash: row.status === 'PAID_CASH',
@@ -115,11 +141,41 @@ function statusFilter(
 
 @Injectable()
 export class InvoicesService {
+  private readonly webUrl: string | undefined;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly files: FileStorageService,
-  ) {}
+    private readonly settings: SettingsService,
+    config: ConfigService<Env, true>,
+  ) {
+    this.webUrl = config
+      .get('PUBLIC_WEB_URL', { infer: true })
+      ?.replace(/\/+$/, '');
+  }
+
+  /**
+   * The shop's view of an invoice. `customer` is always filled (a guest shows the name the shop typed),
+   * `guest` tells them apart, and `payUrl` is the guest's payment link once the shop created it.
+   */
+  private toTraderInvoice({
+    customer,
+    guestPhone,
+    guestName,
+    payToken,
+    ...row
+  }: TraderInvoiceRow) {
+    return {
+      ...toInvoice(row, true),
+      guest: customer === null,
+      customer: customer ?? {
+        name: guestName ?? GUEST_LABEL,
+        phone: guestPhone ?? '',
+      },
+      payUrl: payToken && this.webUrl ? `${this.webUrl}/p/${payToken}` : null,
+    };
+  }
 
   // ───────────── Customer ─────────────
 
@@ -140,7 +196,7 @@ export class InvoicesService {
   // ───────────── Trader ─────────────
 
   listForTrader(ownerId: string, q: ListInvoicesQuery) {
-    return this.list({ shop: { ownerId }, ...statusFilter(q.status) }, q, true);
+    return this.listForShop({ shop: { ownerId }, ...statusFilter(q.status) }, q);
   }
 
   /** Dashboard numbers for the trader's own shop (scoped by ownerId; aggregates only). */
@@ -244,13 +300,10 @@ export class InvoicesService {
   async getForTrader(ownerId: string, id: string) {
     const row = await this.prisma.invoice.findFirst({
       where: { id, shop: { ownerId } },
-      select: {
-        ...INVOICE_SELECT,
-        customer: { select: { name: true, phone: true } },
-      },
+      select: TRADER_INVOICE_SELECT,
     });
     if (!row) throw new NotFoundException('Invoice not found');
-    return toInvoice(row, true);
+    return this.toTraderInvoice(row);
   }
 
   /**
@@ -281,7 +334,9 @@ export class InvoicesService {
     const subtotal = items.reduce((sum, item) => sum + item.amount, 0);
     if (subtotal <= 0 || subtotal > MAX_INVOICE_SUBTOTAL)
       throw new BadRequestException('Invoice total is out of range');
-    const vat = Math.round((subtotal * VAT_BASIS_POINTS) / 10_000);
+    // The rate in force now (dashboard setting); stored on the invoice so later changes never alter it.
+    const vatBps = await this.settings.vatBps();
+    const vat = Math.round((subtotal * vatBps) / 10_000);
     const total = subtotal + vat;
 
     const replay = async () => {
@@ -290,15 +345,18 @@ export class InvoicesService {
         where: { shopId_idempotencyKey: { shopId: shop.id, idempotencyKey } },
         select: {
           id: true,
-          total: true,
+          subtotal: true,
+          guestPhone: true,
           customer: { select: { phone: true } },
         },
       });
       if (!previous) return null;
       // A reused key must describe the same invoice; otherwise it's a client bug, never a silent success.
       if (
-        previous.customer.phone !== dto.customerPhone ||
-        previous.total !== total
+        (previous.customer?.phone ?? previous.guestPhone) !==
+          dto.customerPhone ||
+        // Subtotal, not total: a VAT setting change between retries must not turn a retry into a conflict.
+        previous.subtotal !== subtotal
       ) {
         throw new ConflictException(
           'Idempotency-Key was already used for a different invoice',
@@ -312,21 +370,25 @@ export class InvoicesService {
     const previous = await replay();
     if (previous) return previous;
 
-    const customer = await this.prisma.user.findUnique({
+    const account = await this.prisma.user.findUnique({
       where: { phone: dto.customerPhone },
       select: { id: true, status: true, phoneVerifiedAt: true },
     });
-    if (
-      !customer ||
-      !customer.phoneVerifiedAt ||
-      customer.status !== 'ACTIVE'
-    ) {
+    if (account?.id === ownerId)
+      throw new BadRequestException('You cannot invoice yourself');
+    const registered =
+      account && account.phoneVerifiedAt && account.status === 'ACTIVE'
+        ? account
+        : null;
+    // A guest invoice only for a number with no usable account: never to get around a suspended one.
+    const guest =
+      !registered && dto.allowGuest && account?.status !== 'SUSPENDED';
+    if (!registered && !guest) {
       throw new NotFoundException(
         'No active customer account with this phone number',
       );
     }
-    if (customer.id === ownerId)
-      throw new BadRequestException('You cannot invoice yourself');
+    const customer = registered;
 
     // Random, non-sequential number (unguessable; leaks no volume). Retried on the rare collision.
     let invoice: { id: string };
@@ -339,18 +401,23 @@ export class InvoicesService {
               data: {
                 number,
                 shopId: shop.id,
-                customerId: customer.id,
+                customerId: customer?.id ?? null,
+                guestPhone: customer ? null : dto.customerPhone,
+                guestName: customer ? null : (dto.customerName ?? null),
                 car: dto.car,
                 carColor: dto.carColor ?? null,
                 dueDate: dto.dueDate,
                 subtotal,
                 vat,
+                vatBps,
                 total,
                 idempotencyKey: idempotencyKey ?? null,
                 items: { create: items },
               },
               select: { id: true },
             });
+            // A guest has no app to notify: the shop shares the payment link (or collects cash).
+            if (!customer) return created;
             await this.notifications.create(
               customer.id,
               {
@@ -420,6 +487,7 @@ export class InvoicesService {
         throw new ConflictException(
           'Only unpaid invoices can be marked as paid',
         );
+      if (!row.customerId) return; // a guest has no app to notify
       await this.notifications.create(
         row.customerId,
         {
@@ -447,6 +515,8 @@ export class InvoicesService {
           id,
           shop: { ownerId },
           status: 'UNPAID',
+          // In-app reminders need an app account: a guest gets the payment link instead.
+          customerId: { not: null },
           OR: [{ lastReminderAt: null }, { lastReminderAt: { lt: since } }],
         },
         data: { lastReminderAt: now },
@@ -462,6 +532,11 @@ export class InvoicesService {
         },
       });
       if (!row) throw new NotFoundException('Invoice not found');
+      if (!row.customerId) {
+        throw new ConflictException(
+          'Guest invoices have no in-app reminders: share the payment link',
+        );
+      }
       if (count !== 1) {
         throw new ConflictException(
           row.status === 'UNPAID'
@@ -480,6 +555,42 @@ export class InvoicesService {
         tx,
       );
     });
+    return this.getForTrader(ownerId, id);
+  }
+
+  /**
+   * The payment link of a guest invoice (customer with no account): a public page on the website where
+   * the customer sees the invoice and pays online. Created once (a random 32-byte secret) and reused.
+   */
+  async createPayLink(ownerId: string, id: string) {
+    if (!this.webUrl) {
+      throw new ServiceUnavailableException(
+        'Payment links are not configured (PUBLIC_WEB_URL)',
+      );
+    }
+    const invoice = await this.prisma.invoice.findFirst({
+      where: { id, shop: { ownerId } },
+      select: { status: true, customerId: true, payToken: true },
+    });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    if (invoice.customerId) {
+      throw new ConflictException(
+        'Payment links are for guest invoices: registered customers pay in the app',
+      );
+    }
+    if (invoice.status !== 'UNPAID')
+      throw new ConflictException('Only unpaid invoices can be paid by link');
+    if (!invoice.payToken) {
+      // Claimed atomically (payToken IS NULL): two taps can't create two different links.
+      await withUniqueRetry(
+        () =>
+          this.prisma.invoice.updateMany({
+            where: { id, shop: { ownerId }, payToken: null },
+            data: { payToken: newPayToken() },
+          }),
+        isUniqueViolation,
+      );
+    }
     return this.getForTrader(ownerId, id);
   }
 
@@ -526,25 +637,31 @@ export class InvoicesService {
 
   // ───────────── Internals ─────────────
 
-  private async list(
-    where: Prisma.InvoiceWhereInput,
-    q: ListInvoicesQuery,
-    withCustomer = false,
-  ) {
-    const select = withCustomer
-      ? { ...INVOICE_SELECT, customer: { select: { name: true, phone: true } } }
-      : INVOICE_SELECT;
+  private async list(where: Prisma.InvoiceWhereInput, q: ListInvoicesQuery) {
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
         where,
         orderBy: { issuedAt: 'desc' },
         ...paginate(q.page, q.limit),
-        select,
+        select: INVOICE_SELECT,
+      }),
+      this.prisma.invoice.count({ where }),
+    ]);
+    return { items: rows.map((r) => toInvoice(r)), page: q.page, limit: q.limit, total };
+  }
+
+  private async listForShop(where: Prisma.InvoiceWhereInput, q: ListInvoicesQuery) {
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.invoice.findMany({
+        where,
+        orderBy: { issuedAt: 'desc' },
+        ...paginate(q.page, q.limit),
+        select: TRADER_INVOICE_SELECT,
       }),
       this.prisma.invoice.count({ where }),
     ]);
     return {
-      items: rows.map((r) => toInvoice(r, withCustomer)),
+      items: rows.map((r) => this.toTraderInvoice(r)),
       page: q.page,
       limit: q.limit,
       total,

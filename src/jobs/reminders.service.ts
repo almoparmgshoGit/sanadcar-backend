@@ -53,6 +53,8 @@ export class RemindersService {
       where: {
         status: 'UNPAID',
         reminderCount: 0,
+        // In-app reminders need an account (guest invoices get the shop's payment link instead).
+        customerId: { not: null },
         dueDate: { gte: now, lt: new Date(now.getTime() + 24 * HOUR) },
         issuedAt: { lt: new Date(now.getTime() - 12 * HOUR) },
       },
@@ -61,6 +63,7 @@ export class RemindersService {
     });
     let sent = 0;
     for (const inv of rows) {
+      if (!inv.customerId) continue;
       const ok = await this.claimAndNotify(inv.id, { reminderCount: 0 }, now, {
         userId: inv.customerId,
         title: 'فاتورة تستحق قريباً',
@@ -77,6 +80,7 @@ export class RemindersService {
     const rows = await this.prisma.invoice.findMany({
       where: {
         status: 'UNPAID',
+        customerId: { not: null },
         dueDate: { lt: now },
         reminderCount: { lt: MAX_REMINDERS },
         OR: [{ lastReminderAt: null }, { lastReminderAt: { lt: gapStart } }],
@@ -87,6 +91,7 @@ export class RemindersService {
     });
     let sent = 0;
     for (const inv of rows) {
+      if (!inv.customerId) continue;
       const ok = await this.claimAndNotify(
         inv.id,
         { reminderCount: inv.reminderCount, OR: [{ lastReminderAt: null }, { lastReminderAt: { lt: gapStart } }] },

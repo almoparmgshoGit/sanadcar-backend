@@ -1,7 +1,6 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import type { InvoiceStatus, Prisma, ShopStatus } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { VAT_BASIS_POINTS } from '../common/constants.js';
 import { SettingsService, commissionOf } from '../settings/settings.service.js';
 import type { AuthStaff } from '../common/auth/admin.js';
 import { FileStorageService } from '../files/file-storage.service.js';
@@ -26,6 +25,8 @@ const change = (current: number, previous: number) =>
 /** Short display code from a UUID, e.g. "SH-4F2A9C". The UUID stays the real identifier. */
 const code = (prefix: string, id: string) => `${prefix}-${id.replace(/-/g, '').slice(0, 6).toUpperCase()}`;
 const formatPhone = (phone: string) => `+966 ${phone.replace(/^(\d{2})(\d{3})(\d{4})$/, '$1 $2 $3')}`;
+/** A guest invoice's customer (no Sanad Car account) when the shop didn't type a name. */
+const GUEST_LABEL = 'عميل غير مسجّل';
 
 function invoiceStatus(row: { status: InvoiceStatus; dueDate: Date }) {
   if (row.status === 'UNPAID') return row.dueDate < new Date() ? 'overdue' : 'unpaid';
@@ -49,6 +50,7 @@ const INVOICE_SELECT = {
   car: true,
   subtotal: true,
   vat: true,
+  vatBps: true,
   total: true,
   dueDate: true,
   issuedAt: true,
@@ -56,6 +58,8 @@ const INVOICE_SELECT = {
   cancelledAt: true,
   shop: { select: { id: true, name: true } },
   customer: { select: { id: true, name: true, phone: true } },
+  guestPhone: true,
+  guestName: true,
   items: { orderBy: { sortOrder: 'asc' }, select: { name: true, quantity: true, amount: true } },
   payment: { select: { method: true, transactionId: true } },
 } satisfies Prisma.InvoiceSelect;
@@ -71,13 +75,16 @@ function toAdminInvoice(row: InvoiceRow, bps: number) {
     uuid: row.id,
     shopId: row.shop.id,
     shop: row.shop.name,
-    customerId: row.customer.id,
-    customer: row.customer.name,
-    customerPhone: formatPhone(row.customer.phone),
+    /** Null for a guest invoice (the number has no account): no customer page to open. */
+    customerId: row.customer?.id ?? null,
+    customer: row.customer?.name ?? row.guestName ?? GUEST_LABEL,
+    customerPhone: formatPhone(row.customer?.phone ?? row.guestPhone ?? ''),
+    guest: row.customer === null,
     car: row.car,
     amount: sar(row.total),
     subtotal: sar(row.subtotal),
     vat: sar(row.vat),
+    vatPct: row.vatBps / 100,
     method: row.status === 'PAID_CASH' ? 'cash' : (row.payment?.method.toLowerCase() ?? null),
     transactionId: row.payment?.transactionId ?? null,
     status,
@@ -384,6 +391,7 @@ export class AdminDataService {
 
     const stats = new Map<string, { count: number; paid: number; due: number }>();
     for (const g of byStatus) {
+      if (!g.customerId) continue; // guest invoices belong to no customer account
       const s = stats.get(g.customerId) ?? { count: 0, paid: 0, due: 0 };
       s.count += g._count._all;
       if (g.status === 'PAID') s.paid += g._sum.total ?? 0;
@@ -475,7 +483,7 @@ export class AdminDataService {
     const thisMonth = paidThis._sum.total ?? 0;
     const lastMonth = paidLast._sum.total ?? 0;
     return {
-      rates: { commissionPct: bps / 100, vatPct: VAT_BASIS_POINTS / 100 },
+      rates: { commissionPct: bps / 100, vatPct: (await this.settings.vatBps()) / 100 },
       kpis: {
         platformFees: { value: sar(commissionOf(thisMonth, bps)), change: change(commissionOf(thisMonth, bps), commissionOf(lastMonth, bps)) },
         overdue: { value: sar(overdue._sum.total ?? 0), count: overdue._count._all },
@@ -493,13 +501,15 @@ export class AdminDataService {
       select: { id: true, status: true, total: true, customerId: true, shop: { select: { name: true } } },
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
+    const { customerId } = invoice;
+    if (!customerId) throw new ConflictException('Guest invoice: the customer has no account to notify');
     if (kind === 'reminder' && invoice.status !== 'UNPAID') throw new ConflictException('Invoice is not unpaid');
     if (kind === 'receipt' && invoice.status !== 'PAID') throw new ConflictException('Invoice is not paid');
 
     const amount = `${(invoice.total / 100).toFixed(2)} ر.س`;
     await this.prisma.$transaction(async (tx) => {
       await this.notifications.create(
-        invoice.customerId,
+        customerId,
         kind === 'reminder'
           ? { kind: 'REMINDER', title: 'تذكير بالدفع', body: `فاتورة ${number} من ${invoice.shop.name} بانتظار الدفع · ${amount}`, target: { invoiceId: invoice.id } }
           : { kind: 'PAID', title: 'إيصال الدفع', body: `تم دفع فاتورة ${number} من ${invoice.shop.name} · ${amount}`, target: { invoiceId: invoice.id } },

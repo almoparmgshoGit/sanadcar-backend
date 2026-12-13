@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { halalasSchema, paginationSchema, phoneSchema, safeMultilineText, safeText } from '../common/validation.js';
+import { paginationSchema, phoneSchema, safeMultilineText, safeText } from '../common/validation.js';
 
 const booleanQuery = z.enum(['true', 'false']).transform((v) => v === 'true');
 const minutesOfDay = z.number().int().min(0).max(1439);
@@ -29,8 +29,8 @@ export const reviewsQuerySchema = z.strictObject(paginationSchema);
 
 export const serviceSchema = z.strictObject({
   name: safeText(2, 80),
-  /** Halalas. */
-  price: halalasSchema,
+  /** Halalas. 0 = no price listed (traders may list just the services they offer). */
+  price: z.number().int().min(0).max(100_000_000).default(0),
   priceFrom: z.boolean().default(false),
   duration: safeText(1, 30).optional(),
 });
