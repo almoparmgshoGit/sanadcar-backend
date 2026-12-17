@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   Param,
   Patch,
@@ -22,9 +23,11 @@ import { uuidSchema } from '../common/validation.js';
 import { MAX_UPLOAD_BYTES } from '../files/file-storage.service.js';
 import {
   AdminEditService,
+  adminShopCreateSchema,
   adminShopStatusSchema,
   adminShopUpdateSchema,
   adminUserUpdateSchema,
+  type AdminShopCreate,
   type AdminShopStatus,
   type AdminShopUpdate,
   type AdminUserUpdate,
@@ -47,6 +50,14 @@ export class AdminEditController {
     return this.edit.shopOptions();
   }
 
+  /** Adds an active shop (and, for a new number, its owner account; the one-time password comes back once). */
+  @AdminAccess('shops')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post('shops')
+  @Header('Cache-Control', 'no-store')
+  createShop(@CurrentStaff() staff: AuthStaff, @Body({ schema: adminShopCreateSchema }) dto: AdminShopCreate, @Req() req: Request) {
+    return this.edit.createShop(staff, dto, clientMeta(req).ip);
+  }
 
   @AdminAccess('shops')
   @Patch('shops/:id')

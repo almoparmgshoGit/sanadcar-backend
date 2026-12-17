@@ -34,3 +34,23 @@ export async function withUniqueRetry<T>(fn: () => Promise<T>, isCollision: (e: 
     }
   }
 }
+
+/**
+ * One-time password for an account created by staff (shown once in the dashboard, then the owner
+ * changes it from the app). 12 CSPRNG characters, no look-alikes (0/O, 1/l/I), always letters + digits.
+ */
+export function newTempPassword(): string {
+  const letters = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const all = letters + digits;
+  const pick = (chars: string) => chars[randomInt(chars.length)];
+  let out = pick(letters) + pick(digits);
+  for (let i = 2; i < 12; i++) out += pick(all);
+  // Shuffle (Fisher–Yates) so the guaranteed letter and digit aren't always first.
+  const chars = out.split('');
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}

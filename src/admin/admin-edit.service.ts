@@ -2,11 +2,13 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { z } from 'zod';
 import type { Prisma, ShopStatus } from '../generated/prisma/client.js';
 import type { AuthStaff } from '../common/auth/admin.js';
+import { newTempPassword } from '../common/random-codes.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
 import { isValidRegion } from '../common/saudi-regions.js';
 import { phoneSchema, safeMultilineText, safeText } from '../common/validation.js';
 import { FileStorageService } from '../files/file-storage.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
+import { PasswordService } from '../auth/password.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { MAX_SHOP_PHOTOS } from '../shops/shops.service.js';
 import { shopFields } from '../shops/shops.schemas.js';
@@ -33,6 +35,45 @@ export const adminShopUpdateSchema = z
   .refine((v) => Object.keys(v).length > 0, 'nothing to update')
   .refine((v) => (v.latitude === undefined) === (v.longitude === undefined), { message: 'latitude and longitude go together', path: ['longitude'] });
 export type AdminShopUpdate = z.infer<typeof adminShopUpdateSchema>;
+
+/**
+ * A shop added by staff. The owner is found by phone: an existing account is made the shop's owner,
+ * a new number gets an account with a one-time password (returned once, never stored in clear).
+ */
+export const adminShopCreateSchema = z
+  .strictObject({
+    owner: z.strictObject({
+      phone: phoneSchema,
+      /** Required for a new account; ignored for an existing one (its own name is kept). */
+      name: safeText(2, 60).optional(),
+      region: safeText(2, 40).optional(),
+      governorate: safeText(2, 40).optional(),
+    }),
+    name: shopFields.name,
+    categoryId: shopFields.categoryId,
+    crNumber: shopFields.crNumber,
+    /** The shop's contact number; defaults to the owner's. */
+    phone: shopFields.phone.optional(),
+    about: shopFields.about.default(''),
+    latitude: shopFields.latitude,
+    longitude: shopFields.longitude,
+    address: shopFields.address,
+    days: shopFields.days,
+    opensAt: shopFields.opensAt,
+    closesAt: shopFields.closesAt,
+    services: shopFields.services.default([]),
+  })
+  .refine((v) => v.opensAt !== v.closesAt, { message: 'opening and closing times must differ', path: ['closesAt'] })
+  .refine((v) => (v.owner.region === undefined) === (v.owner.governorate === undefined), {
+    message: 'region and governorate go together',
+    path: ['owner', 'governorate'],
+  });
+export type AdminShopCreate = z.infer<typeof adminShopCreateSchema>;
+
+export type AdminShopCreated = {
+  id: string;
+  owner: { phone: string; name: string; created: boolean; tempPassword: string | null };
+};
 
 export const adminShopStatusSchema = z.strictObject({
   status: z.enum(['DRAFT', 'PENDING', 'CHANGES_REQUESTED', 'APPROVED', 'REJECTED', 'SUSPENDED']),
@@ -109,6 +150,7 @@ export class AdminEditService {
     private readonly files: FileStorageService,
     private readonly notifications: NotificationsService,
     private readonly audit: AuditService,
+    private readonly passwords: PasswordService,
   ) {}
 
   // ───────────── Shops ─────────────
@@ -116,6 +158,122 @@ export class AdminEditService {
   async shopOptions() {
     const categories = await this.prisma.category.findMany({ orderBy: { sortOrder: 'asc' }, select: { id: true, name: true } });
     return { categories };
+  }
+
+  /**
+   * Adds an active shop for an owner phone. The owner may be:
+   *  - a new number: an account is created (verified, shop owner) with a one-time password;
+   *  - an unfinished registration (code never verified): taken over the same way;
+   *  - an existing account (customer or owner without a shop): becomes the owner, keeps its password.
+   * Refused when the number already owns a shop, works in another shop, or belongs to a deleted account.
+   */
+  async createShop(staff: AuthStaff, dto: AdminShopCreate, ip?: string): Promise<AdminShopCreated> {
+    const { owner, services, phone, ...fields } = dto;
+    if (owner.region !== undefined && !isValidRegion(owner.region, owner.governorate!)) {
+      throw new BadRequestException('owner.governorate: invalid region or governorate');
+    }
+    const category = await this.prisma.category.findUnique({ where: { id: fields.categoryId }, select: { id: true } });
+    if (!category) throw new BadRequestException('Invalid category');
+
+    const tempPassword = newTempPassword();
+    const passwordHash = await this.passwords.hash(tempPassword);
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        // Serialises concurrent adds for the same number (the phone is unique, this just gives clear errors).
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`admin-shop-owner:${owner.phone}`}))`;
+        const existing = await tx.user.findUnique({
+          where: { phone: owner.phone },
+          select: {
+            id: true,
+            name: true,
+            phoneVerifiedAt: true,
+            deletedAt: true,
+            shop: { select: { id: true } },
+            shopMemberships: { where: { status: { in: ['ACTIVE', 'SUSPENDED'] } }, select: { id: true }, take: 1 },
+          },
+        });
+        if (existing?.deletedAt) throw new ConflictException('owner.phone: this number belongs to a deleted account');
+        if (existing?.shop) throw new ConflictException('owner.phone: this number already owns a shop');
+        if (existing?.shopMemberships.length) throw new ConflictException('owner.phone: this number works as an employee in another shop');
+
+        const fresh = !existing?.phoneVerifiedAt;
+        if (fresh && !owner.name) throw new BadRequestException('owner.name: required for a new account');
+        const region = owner.region ?? 'الرياض';
+        const governorate = owner.governorate ?? 'الرياض';
+
+        let ownerId: string;
+        let ownerName: string;
+        if (!existing) {
+          const created = await tx.user.create({
+            data: {
+              phone: owner.phone,
+              name: owner.name!,
+              accountType: 'BUSINESS',
+              role: 'TRADER',
+              region,
+              governorate,
+              passwordHash,
+              phoneVerifiedAt: new Date(),
+            },
+            select: { id: true, name: true },
+          });
+          ({ id: ownerId, name: ownerName } = created);
+        } else if (fresh) {
+          // Unfinished registration: nobody proved this number yet, so staff take it over.
+          const updated = await tx.user.update({
+            where: { id: existing.id },
+            data: {
+              name: owner.name!,
+              accountType: 'BUSINESS',
+              role: 'TRADER',
+              region,
+              governorate,
+              passwordHash,
+              passwordChangedAt: new Date(),
+              phoneVerifiedAt: new Date(),
+              failedLoginCount: 0,
+              lockedUntil: null,
+            },
+            select: { id: true, name: true },
+          });
+          ({ id: ownerId, name: ownerName } = updated);
+        } else {
+          await tx.user.update({ where: { id: existing.id }, data: { accountType: 'BUSINESS', role: 'TRADER' } });
+          ({ id: ownerId, name: ownerName } = existing);
+        }
+
+        const shop = await tx.shop.create({
+          data: {
+            ...fields,
+            phone: phone ?? owner.phone,
+            ownerId,
+            status: 'APPROVED',
+            submittedAt: new Date(),
+            reviewedAt: new Date(),
+            services: { create: services.map((s, i) => ({ ...s, sortOrder: i })) },
+          },
+          select: { id: true },
+        });
+
+        await this.audit.log(
+          {
+            staffId: staff.id,
+            action: 'shop.create',
+            summary: `أضاف محل «${fields.name}» لـ«${ownerName}» (${fresh ? 'حساب جديد' : 'حساب موجود'})`,
+            targetType: 'shop',
+            targetId: shop.id,
+            ip,
+          },
+          tx,
+        );
+
+        return { id: shop.id, owner: { phone: owner.phone, name: ownerName, created: fresh, tempPassword: fresh ? tempPassword : null } };
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new ConflictException('crNumber: this commercial register number is already registered');
+      throw error;
+    }
   }
 
   async updateShop(staff: AuthStaff, id: string, dto: AdminShopUpdate, ip?: string) {
