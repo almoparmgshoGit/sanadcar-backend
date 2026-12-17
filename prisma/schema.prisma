@@ -549,6 +549,17 @@ model PlatformSettings {
   smsTemplateId    Int?
   /// Digits in the codes the template sends; the app shows this many boxes.
   smsCodeLength    Int      @default(4)
+  /// Map shown in the website, the app and the dashboard: "osm" (free OpenStreetMap, no key), "google" or "mapbox".
+  mapsProvider     String   @default("osm") @db.VarChar(10)
+  /// Google Maps JavaScript API key (browser key). Public by design: it is sent to every visitor, so it must be
+  /// restricted to the site's domains (HTTP referrers) in Google Cloud.
+  googleMapsKey    String   @default("") @db.VarChar(200)
+  /// Optional Google Cloud Map ID (map styling).
+  googleMapId      String   @default("") @db.VarChar(100)
+  /// Mapbox public token (pk.…). Public by design: restrict it to the site's URLs in the Mapbox account.
+  mapboxToken      String   @default("") @db.VarChar(300)
+  /// Mapbox style URL, mapbox://styles/<user>/<style>. Empty = mapbox/streets-v12.
+  mapboxStyle      String   @default("") @db.VarChar(200)
   updatedAt        DateTime @updatedAt
   updatedById      String?  @db.Uuid
 }

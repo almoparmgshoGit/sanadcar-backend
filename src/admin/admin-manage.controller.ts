@@ -7,6 +7,7 @@ import { clientMeta } from '../common/client-meta.js';
 import { passwordSchema, safeMultilineText, safeText, uuidSchema } from '../common/validation.js';
 import { PayoutsService } from '../payouts/payouts.service.js';
 import { ReviewReportsService } from '../reviews/review-reports.service.js';
+import { MAPS_PROVIDERS } from '../settings/settings.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AdminManageService, CATEGORY_ICONS } from './admin-manage.service.js';
 import { AdminStatsService } from './admin-stats.service.js';
@@ -89,6 +90,13 @@ const settingsSchema = z
     payCard: z.boolean().optional(),
     payTabby: z.boolean().optional(),
     otpDevMode: z.boolean().optional(),
+    mapsProvider: z.enum(MAPS_PROVIDERS).optional(),
+    /** Google Maps browser key ('' removes it). */
+    googleMapsKey: z.union([z.literal(''), z.string().trim().regex(/^AIza[\w-]{35}$/, 'invalid key')]).optional(),
+    googleMapId: z.union([z.literal(''), z.string().trim().regex(/^[\w-]{1,100}$/, 'invalid map id')]).optional(),
+    /** Mapbox public token only: a secret token (sk.) must never reach the browser. */
+    mapboxToken: z.union([z.literal(''), z.string().trim().regex(/^pk\.[\w.-]{20,296}$/, 'invalid token')]).optional(),
+    mapboxStyle: z.union([z.literal(''), z.string().trim().regex(/^mapbox:\/\/styles\/[\w.-]{1,80}\/[\w.-]{1,80}$/, 'invalid style')]).optional(),
   })
   .refine((v) => Object.keys(v).length > 0, 'nothing to update');
 

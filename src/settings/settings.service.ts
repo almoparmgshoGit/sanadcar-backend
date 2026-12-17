@@ -1,4 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import type { Env } from '../config/env.js';
 import { FieldCryptoService } from '../common/crypto/field-crypto.service.js';
 import type { PaymentMethod, PlatformSettings } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -38,8 +40,41 @@ export type SettingsPatch = Partial<
     | 'payCard'
     | 'payTabby'
     | 'otpDevMode'
+    | 'mapsProvider'
+    | 'googleMapsKey'
+    | 'googleMapId'
+    | 'mapboxToken'
+    | 'mapboxStyle'
   >
 >;
+
+export const MAPS_PROVIDERS = ['osm', 'google', 'mapbox'] as const;
+export type MapsProvider = (typeof MAPS_PROVIDERS)[number];
+export const DEFAULT_MAPBOX_STYLE = 'mapbox://styles/mapbox/streets-v12';
+
+/** Map settings every client may know. Only the chosen provider's public keys are sent. */
+export type PublicMaps =
+  | { provider: 'osm' }
+  | { provider: 'google'; google: { key: string; mapId: string | null } }
+  | { provider: 'mapbox'; mapbox: { token: string; style: string } };
+
+/** The fields a provider needs before it can be switched on (empty list = ready). */
+export function missingMapsFields(s: Pick<PlatformSettings, 'mapsProvider' | 'googleMapsKey' | 'mapboxToken'>): string[] {
+  if (s.mapsProvider === 'google' && !s.googleMapsKey) return ['googleMapsKey'];
+  if (s.mapsProvider === 'mapbox' && !s.mapboxToken) return ['mapboxToken'];
+  return [];
+}
+
+export function publicMaps(s: PlatformSettings): PublicMaps {
+  // A provider without its key falls back to the free map rather than a broken one.
+  if (s.mapsProvider === 'google' && s.googleMapsKey) {
+    return { provider: 'google', google: { key: s.googleMapsKey, mapId: s.googleMapId || null } };
+  }
+  if (s.mapsProvider === 'mapbox' && s.mapboxToken) {
+    return { provider: 'mapbox', mapbox: { token: s.mapboxToken, style: s.mapboxStyle || DEFAULT_MAPBOX_STYLE } };
+  }
+  return { provider: 'osm' };
+}
 
 @Injectable()
 export class SettingsService {
@@ -48,7 +83,14 @@ export class SettingsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: FieldCryptoService,
-  ) {}
+    config: ConfigService<Env, true>,
+  ) {
+    const web = config.get('PUBLIC_WEB_URL', { infer: true });
+    this.webOrigin = web ? new URL(web).origin : null;
+  }
+
+  /** The website origin: the app's WebView map runs under it, so keys restricted to the site also work there. */
+  private readonly webOrigin: string | null;
 
   async get(): Promise<PlatformSettings> {
     if (this.cached && Date.now() - this.cached.at < CACHE_MS) return this.cached.value;
@@ -59,6 +101,9 @@ export class SettingsService {
   }
 
   async update(patch: SettingsPatch, staffId: string): Promise<PlatformSettings> {
+    // A map provider can't be switched on (or left on) without its key.
+    const missing = missingMapsFields({ ...(await this.get()), ...patch });
+    if (missing.length) throw new BadRequestException({ message: 'maps_incomplete', fields: missing });
     const value = await this.prisma.platformSettings.update({
       where: { id: SETTINGS_ID },
       data: { ...patch, updatedById: staffId },
@@ -131,6 +176,8 @@ export class SettingsService {
       defaultDueDays: s.defaultDueDays,
       /** VAT on new invoices: percent (0 = no VAT). Lets the app preview totals; the server is authoritative. */
       vatPct: (s.vatEnabled ? s.vatBps : 0) / 100,
+      /** Which map to draw, with its public key. */
+      maps: { ...publicMaps(s), webOrigin: this.webOrigin },
     };
   }
 }
