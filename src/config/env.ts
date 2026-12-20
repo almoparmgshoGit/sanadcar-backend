@@ -49,11 +49,22 @@ const envSchema = z
 
     // The SMS OTP provider key (Authentica) is set from the dashboard and stored encrypted in the DB.
 
-    PAYMENT_PROVIDER: z.enum(['mock']).default('mock'),
+    /** The API's public base URL, e.g. https://sanadcar.sa (no /api/v1). Telr's webhook (transaction advice) is sent there. */
+    PUBLIC_API_URL: z.url({ protocol: /^https?$/ }).optional(),
+
+    /** mock = demo charges (development only); telr = Telr gateway (keys set from the dashboard). */
+    PAYMENT_PROVIDER: z.enum(['mock', 'telr']).default('mock'),
     ALLOW_MOCK_PROVIDERS: bool,
   })
   .superRefine((env, ctx) => {
+    // Telr returns the customer to the website after the hosted page.
+    if (env.PAYMENT_PROVIDER === 'telr' && !env.PUBLIC_WEB_URL) {
+      ctx.addIssue({ code: 'custom', message: 'PUBLIC_WEB_URL is required with PAYMENT_PROVIDER=telr' });
+    }
     if (env.NODE_ENV !== 'production') return;
+    if (env.PUBLIC_API_URL?.startsWith('http://')) {
+      ctx.addIssue({ code: 'custom', message: 'PUBLIC_API_URL must use https in production' });
+    }
     if (!env.ALLOW_MOCK_PROVIDERS && env.PAYMENT_PROVIDER === 'mock') {
       ctx.addIssue({ code: 'custom', message: 'Mock payment provider is not allowed in production (set a real provider)' });
     }

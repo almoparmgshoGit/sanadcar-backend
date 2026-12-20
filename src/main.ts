@@ -48,6 +48,7 @@ async function bootstrap() {
     });
   }
 
+  const TELR_ADVICE_PATH = new RegExp(`^/${API_PREFIX}/payments/telr/advice$`);
   // The only routes that accept multipart uploads (exact paths; ids must be UUIDs).
   const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
   app.use(
@@ -55,10 +56,13 @@ async function bootstrap() {
       new RegExp(`^/${API_PREFIX}/trader/shop/photos$`),
       new RegExp(`^/${API_PREFIX}/admin/shops/${UUID}/photos$`),
       new RegExp(`^/${API_PREFIX}/admin/banners/${UUID}/image$`),
-    ]),
+    ],
+    [TELR_ADVICE_PATH]),
   );
   // Small JSON bodies only; strict mode accepts objects/arrays only; prototype keys are rejected.
   app.useBodyParser('json', { limit: '100kb', strict: true, reviver: rejectPrototypeKeys });
+  // Form bodies reach only Telr's webhook (enforceContentType refuses them everywhere else). Flat keys only.
+  app.useBodyParser('urlencoded', { limit: '20kb', extended: false, parameterLimit: 100 });
 
   app.setGlobalPrefix(API_PREFIX);
   app.useGlobalPipes(new StandardSchemaValidationPipe());

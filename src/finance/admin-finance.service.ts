@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import type { InvoiceStatus, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { AuthStaff } from '../common/auth/admin.js';
@@ -9,6 +9,23 @@ import { FileStorageService } from '../files/file-storage.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { SettingsService, commissionOf } from '../settings/settings.service.js';
 import { WalletService } from '../wallet/wallet.service.js';
+import { PaymentGateway } from '../payments/payment-gateway.js';
+
+type RefundInput = {
+  amount: number;
+  reason: string;
+  deduction: 'full' | 'none' | 'custom';
+  shopAmount?: number;
+  /** wallet = the customer's Sanad Car wallet; card = back to the card / Apple Pay through Telr. */
+  destination?: 'wallet' | 'card';
+};
+
+/** Halalas of a gateway payment that can still go back to the card (0 when it can't be refunded there). */
+function cardRefundable(p: { provider: string | null; status: string; transactionId: string | null; providerRef: string | null; amount: number; walletAmount: number; cardRefunded: number } | null) {
+  // The order ref stands in for a missing transaction ref: Telr's refund needs the real one.
+  if (!p || p.provider !== 'telr' || p.status !== 'SUCCEEDED' || !p.transactionId || p.transactionId === p.providerRef) return 0;
+  return Math.max(0, p.amount - p.walletAmount - p.cardRefunded);
+}
 
 const newRefundReference = () => `RF-${randomDigits(12)}`;
 const sar = (halalas: number) => halalas / 100;
@@ -95,7 +112,10 @@ const HISTORY_CAP = 300;
  */
 @Injectable()
 export class AdminFinanceService {
+  private readonly logger = new Logger(AdminFinanceService.name);
+
   constructor(
+    private readonly gateway: PaymentGateway,
     private readonly prisma: PrismaService,
     private readonly wallet: WalletService,
     private readonly notifications: NotificationsService,
@@ -133,7 +153,21 @@ export class AdminFinanceService {
           customer: { select: { id: true, name: true, phone: true, walletBalance: true } },
           guestPhone: true,
           guestName: true,
-          payment: { select: { method: true, transactionId: true, walletAmount: true, amount: true, createdAt: true, completedAt: true } },
+          payment: {
+            select: {
+              method: true,
+              transactionId: true,
+              walletAmount: true,
+              amount: true,
+              createdAt: true,
+              completedAt: true,
+              provider: true,
+              providerRef: true,
+              providerTest: true,
+              status: true,
+              cardRefunded: true,
+            },
+          },
           payout: { select: { id: true, reference: true, createdAt: true, commissionBps: true } },
           review: { select: { rating: true, text: true, reply: true, hidden: true } },
           refunds: {
@@ -146,6 +180,8 @@ export class AdminFinanceService {
               afterPayout: true,
               deduction: true,
               shopDebt: true,
+              destination: true,
+              providerRef: true,
               recoveredInPayout: { select: { reference: true } },
               createdAt: true,
               createdBy: { select: { name: true } },
@@ -157,6 +193,7 @@ export class AdminFinanceService {
       this.settings.commissionBps(),
     ]);
     if (!row) throw new NotFoundException('Invoice not found');
+    const cardRefundsOn = (await this.settings.get()).telrCardRefunds;
 
     const rate = row.payout?.commissionBps ?? bps;
     const fee = row.status === 'PAID' ? commissionOf(row.total, rate) : 0;
@@ -180,6 +217,10 @@ export class AdminFinanceService {
         /** Halalas: the most a new refund can be. */
         // Refunds go to the customer's wallet: a guest (no account) is refunded outside the app.
         refundableHalalas: row.status === 'PAID' && row.customer ? remaining : 0,
+        /** Halalas: the most a refund to the card (through Telr) can be; 0 = not possible for this invoice. */
+        cardRefundableHalalas: row.status === 'PAID' && remaining > 0 ? Math.min(remaining, cardRefundable(row.payment)) : 0,
+        /** Card refunds are switched on in the payment gateway settings. */
+        cardRefundsEnabled: cardRefundsOn,
         /** Basis points used for this invoice's commission (to preview the shop's share of a refund). */
         commissionBps: rate,
         platformFee: sar(fee),
@@ -207,6 +248,11 @@ export class AdminFinanceService {
                 wallet: sar(row.payment.walletAmount),
                 startedAt: row.payment.createdAt.toISOString(),
                 completedAt: row.payment.completedAt?.toISOString() ?? null,
+                /** "telr" for a payment through the gateway, null for the wallet / demo provider. */
+                gateway: row.payment.provider,
+                test: row.payment.providerTest,
+                /** SAR already refunded to the card. */
+                cardRefunded: sar(row.payment.cardRefunded),
               }
             : null,
       payout: row.payout ? { id: row.payout.id, reference: row.payout.reference, at: row.payout.createdAt.toISOString() } : null,
@@ -246,6 +292,8 @@ export class AdminFinanceService {
         shopDebt: sar(r.shopDebt),
         platformCovers: sar(r.amount - r.shopDebt),
         recoveredIn: r.recoveredInPayout?.reference ?? null,
+        destination: r.destination.toLowerCase(),
+        gatewayRef: r.providerRef,
         by: r.createdBy?.name ?? '—',
         at: r.createdAt.toISOString(),
       })),
@@ -269,12 +317,8 @@ export class AdminFinanceService {
    *    shop's next payout — whether the invoice was already paid out or not.
    *  - Cash invoices are never refundable here (the money never went through the platform).
    */
-  async refund(
-    staff: AuthStaff,
-    invoiceId: string,
-    input: { amount: number; reason: string; deduction: 'full' | 'none' | 'custom'; shopAmount?: number },
-    ip?: string,
-  ) {
+  async refund(staff: AuthStaff, invoiceId: string, input: RefundInput, ip?: string) {
+    if (input.destination === 'card') return this.refundToCard(staff, invoiceId, input, ip);
     const { amount, reason, deduction } = input;
     const result = await withUniqueRetry(
       () =>
@@ -360,7 +404,145 @@ export class AdminFinanceService {
         }),
       isUniqueViolation,
     );
-    return { reference: result.reference, customerWallet: sar(result.balance) };
+    return { reference: result.reference, customerWallet: sar(result.balance) as number | null, destination: 'wallet' as const };
+  }
+
+  /**
+   * Refunds part or all of a PAID invoice to the card (or Apple Pay) it was paid with, through Telr's Remote API.
+   * Works for guests too (no wallet needed). Three steps, so a slow gateway never holds row locks:
+   *  1. Reserve (invoice row locked): checks, then count the amount as refunded on the invoice and the payment.
+   *  2. Ask Telr to refund.
+   *  3. Telr refused → the reservation is undone. Telr refunded → the refund row, notifications and audit.
+   * A crash between 2 and 3 leaves the amount counted as refunded without a row: the safe side (no double refund).
+   */
+  private async refundToCard(staff: AuthStaff, invoiceId: string, input: RefundInput, ip?: string) {
+    const { amount, reason, deduction } = input;
+    const reserved = await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<
+        { id: string; number: string; status: InvoiceStatus; total: number; refundedAmount: number; payoutId: string | null; customerId: string | null; shopId: string; paymentId: string | null }[]
+      >`SELECT "id", "number", "status", "total", "refundedAmount", "payoutId", "customerId", "shopId", "paymentId"
+        FROM "Invoice" WHERE "id" = ${invoiceId}::uuid FOR UPDATE`;
+      const inv = rows[0];
+      if (!inv) throw new NotFoundException('Invoice not found');
+      if (inv.status !== 'PAID' || !inv.paymentId) throw new ConflictException('Only invoices paid through the app can be refunded');
+      const remaining = Number(inv.total) - Number(inv.refundedAmount);
+      if (remaining <= 0) throw new ConflictException('This invoice is already fully refunded');
+      if (amount > remaining) throw new BadRequestException('The amount exceeds what is left to refund');
+      // The payment row is shared by every invoice it paid: lock it too.
+      await tx.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ${inv.paymentId}::uuid FOR UPDATE`;
+      const payment = await tx.payment.findUniqueOrThrow({
+        where: { id: inv.paymentId },
+        select: { id: true, provider: true, status: true, transactionId: true, providerRef: true, providerTest: true, amount: true, walletAmount: true, cardRefunded: true },
+      });
+      const left = cardRefundable(payment);
+      if (left <= 0) throw new ConflictException('This payment cannot be refunded to the card (refund it to the wallet instead)');
+      if (amount > left) throw new BadRequestException('The amount exceeds what was charged to the card');
+      const shopDebt = await this.shopDebtFor(tx, inv.payoutId, amount, deduction, input.shopAmount);
+      await tx.invoice.update({ where: { id: inv.id }, data: { refundedAmount: { increment: amount } } });
+      await tx.payment.update({ where: { id: payment.id }, data: { cardRefunded: { increment: amount } } });
+      return { inv: { ...inv, paymentId: inv.paymentId }, payment: { id: payment.id, transactionRef: payment.transactionId!, test: payment.providerTest }, shopDebt };
+    });
+
+    let gatewayRef: string;
+    try {
+      ({ ref: gatewayRef } = await this.gateway.refundToCard({ transactionRef: reserved.payment.transactionRef, amount, test: reserved.payment.test }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`Card refund refused for invoice ${reserved.inv.number}: ${message}`);
+      await this.prisma.$transaction(async (tx) => {
+        await tx.invoice.update({ where: { id: reserved.inv.id }, data: { refundedAmount: { decrement: amount } } });
+        await tx.payment.update({ where: { id: reserved.payment.id }, data: { cardRefunded: { decrement: amount } } });
+        await this.audit.log(
+          {
+            staffId: staff.id,
+            action: 'invoice.refund_card_failed',
+            summary: `تعذّر استرداد ${money(amount)} إلى البطاقة من الفاتورة ${reserved.inv.number}`,
+            targetType: 'invoice',
+            targetId: reserved.inv.id,
+            ip,
+          },
+          tx,
+        );
+      });
+      throw new BadGatewayException('The payment gateway refused the refund; nothing was refunded');
+    }
+
+    const { inv, shopDebt } = reserved;
+    const result = await withUniqueRetry(
+      () =>
+        this.prisma.$transaction(async (tx) => {
+          const refund = await tx.refund.create({
+            data: {
+              reference: newRefundReference(),
+              invoiceId: inv.id,
+              customerId: inv.customerId,
+              shopId: inv.shopId,
+              amount,
+              reason,
+              afterPayout: inv.payoutId !== null,
+              deduction: deduction === 'full' ? 'FULL' : deduction === 'none' ? 'NONE' : 'CUSTOM',
+              shopDebt,
+              destination: 'CARD',
+              providerRef: gatewayRef.slice(0, 64),
+              createdById: staff.id,
+            },
+            select: { reference: true },
+          });
+          const shop = await tx.shop.findUniqueOrThrow({ where: { id: inv.shopId }, select: { name: true, ownerId: true } });
+          if (inv.customerId) {
+            await this.notifications.create(
+              inv.customerId,
+              {
+                kind: 'REFUND',
+                title: 'تم استرداد مبلغ إلى بطاقتك',
+                body: `استرددنا ${money(amount)} من الفاتورة ${inv.number} (${shop.name}) إلى وسيلة الدفع التي استخدمتها. قد يستغرق ظهوره في حسابك عدة أيام حسب البنك.`,
+                target: { invoiceId: inv.id },
+              },
+              tx,
+            );
+          }
+          await this.notifications.notifyShop(
+            shop.ownerId,
+            'finance.view',
+            {
+              kind: 'REFUND',
+              title: 'استرداد على إحدى فواتيرك',
+              body: shopDebt
+                ? `استُرد ${money(amount)} للعميل من الفاتورة ${inv.number}. سيُخصم ${money(shopDebt)} من تحويلك القادم. السبب: ${reason}`
+                : `استُرد ${money(amount)} للعميل من الفاتورة ${inv.number} على حساب المنصة، دون خصم من مستحقاتك. السبب: ${reason}`,
+              target: { traderInvoiceId: inv.id },
+            },
+            tx,
+          );
+          await this.audit.log(
+            {
+              staffId: staff.id,
+              action: 'invoice.refund',
+              summary: `استرد ${money(amount)} إلى بطاقة العميل عبر Telr من الفاتورة ${inv.number} (${refund.reference}) · على المحل ${money(shopDebt)}`,
+              targetType: 'invoice',
+              targetId: inv.id,
+              ip,
+            },
+            tx,
+          );
+          return refund;
+        }),
+      isUniqueViolation,
+    );
+    return { reference: result.reference, customerWallet: null, destination: 'card' as const };
+  }
+
+  /** What the shop bears of a refund: its full share (amount minus the commission on it), nothing, or a set amount. */
+  private async shopDebtFor(tx: Prisma.TransactionClient, payoutId: string | null, amount: number, deduction: RefundInput['deduction'], shopAmount?: number) {
+    const rate = payoutId
+      ? (await tx.payout.findUniqueOrThrow({ where: { id: payoutId }, select: { commissionBps: true } })).commissionBps
+      : await this.settings.commissionBps();
+    const shopShare = amount - commissionOf(amount, rate);
+    const shopDebt = deduction === 'full' ? shopShare : deduction === 'none' ? 0 : (shopAmount ?? -1);
+    if (!Number.isSafeInteger(shopDebt) || shopDebt < 0 || shopDebt > shopShare) {
+      throw new BadRequestException('The shop deduction must be between 0 and the shop share of the refund');
+    }
+    return shopDebt;
   }
 
   // ───────────── Notes ─────────────

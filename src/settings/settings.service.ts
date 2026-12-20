@@ -16,7 +16,28 @@ export type SmsProviderConfig = { apiKey: string; templateId: number | null; cod
 export type SmsProviderPatch = { apiKey?: string | null; templateId?: number | null; codeLength?: number };
 
 /** The settings row without secrets: what the dashboard may receive. */
-export type PublicSettings = Omit<PlatformSettings, 'smsApiKeyEnc'>;
+export type PublicSettings = Omit<PlatformSettings, 'smsApiKeyEnc' | 'telrAuthKeyEnc' | 'telrApiKeyEnc' | 'telrRemoteKeyEnc' | 'telrAdviceKeyEnc'>;
+
+export const TELR_KEYS = ['authKey', 'apiKey', 'remoteKey', 'adviceKey'] as const;
+export type TelrKey = (typeof TELR_KEYS)[number];
+const TELR_COLUMNS = {
+  authKey: ['telrAuthKeyEnc', 'telrAuthKeyLast4'],
+  apiKey: ['telrApiKeyEnc', 'telrApiKeyLast4'],
+  remoteKey: ['telrRemoteKeyEnc', 'telrRemoteKeyLast4'],
+  adviceKey: ['telrAdviceKeyEnc', 'telrAdviceKeyLast4'],
+} as const satisfies Record<TelrKey, readonly [keyof PlatformSettings, keyof PlatformSettings]>;
+/** Bound as AAD per key: a ciphertext can't be moved to another key's column. */
+const telrContext = (key: TelrKey) => `platform-settings:telr-${key}`;
+
+/** Decrypted Telr settings. Server-side use only: never returned by the API. */
+export type TelrConfig = {
+  storeId: string;
+  testMode: boolean;
+  cardRefunds: boolean;
+} & Record<TelrKey, string | null>;
+
+/** Dashboard change to Telr. A key: a new value, null = remove it, undefined = keep it. */
+export type TelrPatch = { storeId?: string; testMode?: boolean; cardRefunds?: boolean } & Partial<Record<TelrKey, string | null>>;
 /** Short cache: settings are read on hot paths (payments, payouts) but change rarely. */
 const CACHE_MS = 30_000;
 
@@ -112,10 +133,37 @@ export class SettingsService {
     return value;
   }
 
-  /** The settings for the dashboard: the encrypted key is removed, never sent anywhere. */
+  /** The settings for the dashboard: the encrypted keys are removed, never sent anywhere. */
   async getPublic(): Promise<PublicSettings> {
-    const { smsApiKeyEnc: _secret, ...rest } = await this.get();
+    const { smsApiKeyEnc: _sms, telrAuthKeyEnc: _a, telrApiKeyEnc: _b, telrRemoteKeyEnc: _c, telrAdviceKeyEnc: _d, ...rest } = await this.get();
     return rest;
+  }
+
+  async telrConfig(): Promise<TelrConfig> {
+    const s = await this.get();
+    const keys = Object.fromEntries(
+      TELR_KEYS.map((k) => {
+        const enc = s[TELR_COLUMNS[k][0]] as string | null;
+        return [k, enc ? this.crypto.decrypt(enc, telrContext(k)) : null];
+      }),
+    ) as Record<TelrKey, string | null>;
+    return { storeId: s.telrStoreId, testMode: s.telrTestMode, cardRefunds: s.telrCardRefunds, ...keys };
+  }
+
+  async updateTelr(patch: TelrPatch, staffId: string): Promise<void> {
+    const data: Record<string, unknown> = { updatedById: staffId };
+    if (patch.storeId !== undefined) data.telrStoreId = patch.storeId;
+    if (patch.testMode !== undefined) data.telrTestMode = patch.testMode;
+    if (patch.cardRefunds !== undefined) data.telrCardRefunds = patch.cardRefunds;
+    for (const k of TELR_KEYS) {
+      const value = patch[k];
+      if (value === undefined) continue;
+      const [encCol, last4Col] = TELR_COLUMNS[k];
+      data[encCol] = value === null ? null : this.crypto.encrypt(value, telrContext(k));
+      data[last4Col] = value === null ? null : value.slice(-4);
+    }
+    const value = await this.prisma.platformSettings.update({ where: { id: SETTINGS_ID }, data });
+    this.cached = { value, at: Date.now() };
   }
 
   /** Decrypted provider settings, or null when no key is set. Server-side use only. */

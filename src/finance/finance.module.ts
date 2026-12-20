@@ -7,6 +7,7 @@ import { AdminAccess, CurrentStaff, type AuthStaff } from '../common/auth/admin.
 import { clientMeta } from '../common/client-meta.js';
 import { safeMultilineText, safeText, uuidSchema } from '../common/validation.js';
 import { AdminFinanceService } from './admin-finance.service.js';
+import { PaymentsModule } from '../payments/payments.module.js';
 
 /** Halalas, a positive integer (max 1,000,000 SAR — far above any invoice; the service caps to the invoice). */
 const refundSchema = z
@@ -16,6 +17,8 @@ const refundSchema = z
     /** What the shop bears: its full share, nothing (the platform pays), or `shopAmount` halalas. */
     deduction: z.enum(['full', 'none', 'custom']),
     shopAmount: z.number().int().min(0).max(100_000_000).optional(),
+    /** wallet (default) = the customer's wallet; card = back to the card through Telr (guests too). */
+    destination: z.enum(['wallet', 'card']).default('wallet'),
   })
   .refine((v) => (v.deduction === 'custom') === (v.shopAmount !== undefined), {
     message: 'shopAmount is required for a custom deduction (and only then)',
@@ -68,7 +71,7 @@ class AdminFinanceController {
     );
   }
 
-  /** Refund to the customer's wallet. Finance only; strictly rate-limited. */
+  /** Refund to the customer's wallet or card (Telr). Finance only; strictly rate-limited. */
   @AdminAccess('payouts')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('invoices/by-id/:id/refunds')
@@ -102,6 +105,8 @@ class AdminFinanceController {
 }
 
 @Module({
+  // PaymentGateway: card refunds through Telr.
+  imports: [PaymentsModule],
   controllers: [AdminFinanceController],
   providers: [AdminFinanceService, AuditService],
 })

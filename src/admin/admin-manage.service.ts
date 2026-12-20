@@ -6,7 +6,8 @@ import { isUniqueViolation } from '../common/prisma-errors.js';
 import { withUniqueRetry } from '../common/random-codes.js';
 import { PasswordService } from '../auth/password.service.js';
 import { SmsOtpService } from '../auth/sms-otp.service.js';
-import { SettingsService, type SettingsPatch, type SmsProviderPatch } from '../settings/settings.service.js';
+import { SettingsService, TELR_KEYS, type SettingsPatch, type SmsProviderPatch, type TelrPatch } from '../settings/settings.service.js';
+import { PaymentGateway } from '../payments/payment-gateway.js';
 import { AuditService } from './audit.service.js';
 
 /** Random, non-guessable ids for records created from the dashboard (never sequential). */
@@ -41,6 +42,7 @@ export class AdminManageService {
     private readonly settings: SettingsService,
     private readonly smsOtp: SmsOtpService,
     private readonly audit: AuditService,
+    private readonly gateway: PaymentGateway,
   ) {}
 
   // ───────────── Staff ─────────────
@@ -293,7 +295,20 @@ export class AdminManageService {
 
   async getSettings() {
     // getPublic() has no encrypted key; the provider fields are regrouped below.
-    const { updatedById: _ignored, smsApiKeyLast4, smsTemplateId, smsCodeLength, ...s } = await this.settings.getPublic();
+    const {
+      updatedById: _ignored,
+      smsApiKeyLast4,
+      smsTemplateId,
+      smsCodeLength,
+      telrStoreId,
+      telrAuthKeyLast4,
+      telrApiKeyLast4,
+      telrRemoteKeyLast4,
+      telrAdviceKeyLast4,
+      telrTestMode,
+      telrCardRefunds,
+      ...s
+    } = await this.settings.getPublic();
     return {
       ...s,
       updatedAt: s.updatedAt.toISOString(),
@@ -305,6 +320,21 @@ export class AdminManageService {
         templateId: smsTemplateId,
         codeLength: smsCodeLength,
         devModeAllowed: this.smsOtp.devModeAllowed,
+      },
+      // "Payment gateway" section (Telr). Keys are write-only: only whether each is set and its last 4 characters.
+      gateway: {
+        provider: 'telr' as const,
+        /** The server runs the real gateway (PAYMENT_PROVIDER=telr); otherwise payments are the demo provider. */
+        active: this.gateway.provider === 'telr',
+        storeId: telrStoreId,
+        authKeyLast4: telrAuthKeyLast4,
+        apiKeyLast4: telrApiKeyLast4,
+        remoteKeyLast4: telrRemoteKeyLast4,
+        adviceKeyLast4: telrAdviceKeyLast4,
+        testMode: telrTestMode,
+        cardRefunds: telrCardRefunds,
+        /** To paste in Telr's "Transaction advice" settings (null when PUBLIC_API_URL isn't set). */
+        adviceUrl: this.gateway.adviceUrl,
       },
     };
   }
@@ -330,6 +360,42 @@ export class AdminManageService {
       ip,
     });
     return this.getSettings();
+  }
+
+  /**
+   * Telr store ID, keys, test mode and card refunds. System administrators only (on top of the "settings"
+   * permission): these keys move money. The audit log records what changed, never a key.
+   */
+  async updatePaymentGateway(actor: AuthStaff, patch: TelrPatch, ip?: string) {
+    if (!(await this.isSuper(actor))) throw new ForbiddenException('Only a system administrator can change the payment gateway');
+    if (patch.cardRefunds === true) {
+      const current = await this.settings.telrConfig();
+      if (!(patch.remoteKey ?? (patch.remoteKey === null ? null : current.remoteKey))) {
+        throw new BadRequestException({ message: 'gateway_incomplete', fields: ['remoteKey'] });
+      }
+    }
+    await this.settings.updateTelr(patch, actor.id);
+    const labels: Record<string, string> = { authKey: 'مفتاح صفحة الدفع', apiKey: 'مفتاح API للتطبيق', remoteKey: 'مفتاح الاسترجاع', adviceKey: 'مفتاح الإشعارات' };
+    const changes = [
+      patch.storeId !== undefined ? `رقم المتجر ${patch.storeId || 'محذوف'}` : null,
+      ...TELR_KEYS.map((k) => (patch[k] === null ? `حذف ${labels[k]}` : patch[k] !== undefined ? `${labels[k]} جديد ينتهي بـ ${patch[k]!.slice(-4)}` : null)),
+      patch.testMode !== undefined ? (patch.testMode ? 'تفعيل الوضع التجريبي' : 'إيقاف الوضع التجريبي (دفع حقيقي)') : null,
+      patch.cardRefunds !== undefined ? (patch.cardRefunds ? 'تفعيل الاسترجاع للبطاقة' : 'إيقاف الاسترجاع للبطاقة') : null,
+    ].filter(Boolean);
+    await this.audit.log({
+      staffId: actor.id,
+      action: 'settings.payment_gateway',
+      summary: `عدّل بوابة الدفع Telr (${changes.join('، ')})`.slice(0, 300),
+      targetType: 'settings',
+      ip,
+    });
+    return this.getSettings();
+  }
+
+  /** Creates a 1 SAR order in Telr test mode with each key (nothing is charged). */
+  async testPaymentGateway(actor: AuthStaff) {
+    if (!(await this.isSuper(actor))) throw new ForbiddenException('Only a system administrator can test the payment gateway');
+    return this.gateway.testConnection();
   }
 
   /** Checks the stored key against the provider (balance call). Sends nothing. */

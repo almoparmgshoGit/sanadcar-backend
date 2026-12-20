@@ -1,19 +1,27 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import type { PaymentMethod } from '../generated/prisma/client.js';
+import { ConfigService } from '@nestjs/config';
+import type { Env } from '../config/env.js';
+import type { PaymentMethod, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
 import { randomDigits } from '../common/random-codes.js';
 import { WalletService } from '../wallet/wallet.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { SettingsService } from '../settings/settings.service.js';
-import { PaymentGateway } from './payment-gateway.js';
+import { PaymentGateway, type ChargeResult, type Checkout, type PaymentChannel, type StartInput } from './payment-gateway.js';
+import type { TelrCustomer } from './telr.client.js';
 import { SHOP_COVER_PHOTO, withShopCover } from '../common/shop-cover.js';
 
-/** Online methods open to a guest (payment link): no wallet (no account), no Tabby (needs the customer's identity). */
-export type GuestPaymentMethod = Extract<PaymentMethod, 'APPLEPAY' | 'MADA' | 'CARD'>;
+/** Online methods open to a guest (payment link): no wallet (no account). */
+export type GuestPaymentMethod = Extract<PaymentMethod, 'APPLEPAY' | 'MADA' | 'CARD' | 'TABBY'>;
 
-/** A payment stuck in PENDING longer than this (e.g. crash mid-charge) releases its invoices. */
+/** A payment stuck in PENDING before it reached the gateway (e.g. crash mid-start) releases its invoices after this. */
 const STALE_PENDING_MS = 15 * 60 * 1000;
+/**
+ * A gateway payment Telr still reports as pending after this is given up (Telr orders expire well before:
+ * 30 minutes for the Payments API). "Held" (authorised) payments are never given up automatically.
+ */
+const GATEWAY_EXPIRY_MS = 60 * 60 * 1000;
 
 const PAYMENT_SELECT = {
   id: true,
@@ -25,8 +33,21 @@ const PAYMENT_SELECT = {
   walletAmount: true,
   createdAt: true,
   completedAt: true,
+  checkout: true,
   invoices: { select: { id: true } },
-} as const;
+} as const satisfies Prisma.PaymentSelect;
+
+const RECONCILE_SELECT = {
+  id: true,
+  status: true,
+  provider: true,
+  providerRef: true,
+  providerTest: true,
+  checkout: true,
+  amount: true,
+  walletAmount: true,
+  createdAt: true,
+} as const satisfies Prisma.PaymentSelect;
 
 /**
  * Payments are a strict state machine guarded by atomic DB updates:
@@ -39,10 +60,14 @@ const PAYMENT_SELECT = {
  *  - Invoices must belong to the caller (customerId in the WHERE clause → no IDOR).
  *  - Wallet: the wallet part is debited inside the reservation transaction (user row locked). If the rest
  *    of the payment fails, the same amount is credited back (PAYMENT_REVERSAL) when the payment is finalised.
+ *  - Telr: the payment stays PENDING while the customer pays on Telr's page / SDK. It is settled only from
+ *    Telr's own answer (server-to-server), triggered by the client returning, Telr's webhook, a retry,
+ *    or the background reconciliation — whichever comes first; `finalize` runs exactly once.
  */
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
+  private readonly webUrl: string | null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -50,20 +75,34 @@ export class PaymentsService {
     private readonly notifications: NotificationsService,
     private readonly settings: SettingsService,
     private readonly wallet: WalletService,
-  ) {}
+    config: ConfigService<Env, true>,
+  ) {
+    const web = config.get('PUBLIC_WEB_URL', { infer: true });
+    this.webUrl = web ? web.replace(/\/+$/, '') : null;
+  }
 
   /**
    * `method: WALLET` pays everything from the wallet (refused if the balance is short).
    * `useWallet` with another method takes what the wallet has first and charges the rest with `method`.
+   * With Telr the answer is `pending` with a `checkout` (hosted page URL or SDK links) to complete.
    */
-  async pay(userId: string, idempotencyKey: string, invoiceIds: string[], method: PaymentMethod, useWallet = false) {
+  async pay(
+    userId: string,
+    idempotencyKey: string,
+    invoiceIds: string[],
+    method: PaymentMethod,
+    useWallet = false,
+    channel: PaymentChannel = 'app',
+    appHasSdk = true,
+  ) {
     const previous = await this.findByKey(userId, idempotencyKey);
     if (previous) return this.replay(previous, invoiceIds);
 
     // Methods can be switched off from the dashboard (e.g. a provider outage).
     if (!(await this.settings.isMethodEnabled(method))) throw new BadRequestException('This payment method is currently unavailable');
+    if (method !== 'WALLET') await this.gateway.ensureReady(channel, method, appHasSdk);
 
-    await this.releaseStalePayments(userId);
+    await this.releaseStalePayments({ userId });
 
     let paymentId: string;
     let amount: number;
@@ -112,19 +151,34 @@ export class PaymentsService {
       throw error;
     }
 
-    let result: Awaited<ReturnType<PaymentGateway['charge']>>;
-    try {
+    if (chargedMethod === 'WALLET') {
+      await this.finalize(paymentId, { ok: true, transactionId: `WL-${randomDigits(12)}` });
+    } else {
       // Only the part not covered by the wallet goes to the provider.
-      result =
-        chargedMethod === 'WALLET'
-          ? { ok: true, transactionId: `WL-${randomDigits(12)}` }
-          : await this.gateway.charge({ paymentId, amount: amount - walletAmount, method: chargedMethod });
-    } catch (error) {
-      this.logger.error(`Gateway error for payment ${paymentId}`, error instanceof Error ? error.stack : undefined);
-      result = { ok: false, reason: 'gateway_error' };
+      const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { name: true, email: true, phone: true, governorate: true } });
+      await this.startGateway({
+        paymentId,
+        amount: amount - walletAmount,
+        method: chargedMethod,
+        channel,
+        appHasSdk,
+        customer: { name: user.name, email: user.email, phone: `966${user.phone}`, city: user.governorate },
+        returnUrl: `${this.webUrl}/pay/return?payment=${paymentId}${channel === 'app' ? '&app=1' : ''}`,
+      });
     }
+    return this.get(userId, paymentId);
+  }
 
-    await this.finalize(paymentId, result);
+  /**
+   * Settles a pending payment from Telr's answer (the client calls this when the customer is back from
+   * Telr's page or SDK). Never trusts what the client says about the outcome.
+   * `abandon`: the customer closed or cancelled Telr's page / SDK — if Telr still has the order open, it is
+   * given up now so the invoices can be paid again (a paid or declined order is settled as Telr says).
+   */
+  async verify(userId: string, paymentId: string, abandon = false) {
+    const owned = await this.prisma.payment.findFirst({ where: { id: paymentId, userId }, select: { id: true } });
+    if (!owned) throw new NotFoundException('Payment not found');
+    await this.reconcile(paymentId, { giveUpPending: abandon });
     return this.get(userId, paymentId);
   }
 
@@ -135,7 +189,7 @@ export class PaymentsService {
    * (shop, items, amounts, status) and the name the shop typed — never the phone or anything else.
    */
   async guestInvoice(token: string) {
-    await this.releaseStaleGuestPayments(token);
+    await this.releaseStalePayments({ token });
     const invoice = await this.prisma.invoice.findUnique({
       where: { payToken: token },
       select: {
@@ -172,27 +226,35 @@ export class PaymentsService {
             ? 'paid'
             : status.toLowerCase(),
       paidInCash: status === 'PAID_CASH',
-      /** Online methods a guest can use (no wallet: no account; no Tabby: it needs the customer's identity). */
-      paymentMethods: [s.payApplePay && 'applepay', s.payMada && 'mada', s.payCard && 'card'].filter(Boolean) as string[],
+      /** Online methods a guest can use (no wallet: no account). Tabby only through the real gateway. */
+      paymentMethods: [
+        s.payApplePay && 'applepay',
+        s.payMada && 'mada',
+        s.payCard && 'card',
+        s.payTabby && this.gateway.provider === 'telr' && 'tabby',
+      ].filter(Boolean) as string[],
     };
   }
 
   /**
    * A guest pays the invoice behind a payment link. Same state machine as `pay` (atomic UNPAID → PROCESSING
-   * reservation, amount from the DB, Idempotency-Key replays), with no user and no wallet.
+   * reservation, amount from the DB, Idempotency-Key replays), with no user and no wallet. Always the website.
    */
   async payGuest(token: string, idempotencyKey: string, method: GuestPaymentMethod) {
     const previous = await this.findGuestByKey(idempotencyKey);
     if (previous) return this.replayGuest(previous, token);
 
     if (!(await this.settings.isMethodEnabled(method))) throw new BadRequestException('This payment method is currently unavailable');
-    await this.releaseStaleGuestPayments(token);
+    if (method === 'TABBY' && this.gateway.provider !== 'telr') throw new BadRequestException('This payment method is currently unavailable');
+    await this.gateway.ensureReady('web', method);
+    await this.releaseStalePayments({ token });
 
     let paymentId: string;
     let amount: number;
+    let invoiceInfo: { guestName: string | null; guestPhone: string | null };
     try {
-      ({ paymentId, amount } = await this.prisma.$transaction(async (tx) => {
-        const invoice = await tx.invoice.findUnique({ where: { payToken: token }, select: { id: true, total: true } });
+      ({ paymentId, amount, invoiceInfo } = await this.prisma.$transaction(async (tx) => {
+        const invoice = await tx.invoice.findUnique({ where: { payToken: token }, select: { id: true, total: true, guestName: true, guestPhone: true } });
         if (!invoice) throw new NotFoundException('Payment link not found');
         const reserved = await tx.invoice.updateMany({
           where: { id: invoice.id, payToken: token, customerId: null, status: 'UNPAID' },
@@ -204,7 +266,7 @@ export class PaymentsService {
           select: { id: true },
         });
         await tx.invoice.update({ where: { id: invoice.id }, data: { paymentId: payment.id } });
-        return { paymentId: payment.id, amount: invoice.total };
+        return { paymentId: payment.id, amount: invoice.total, invoiceInfo: { guestName: invoice.guestName, guestPhone: invoice.guestPhone } };
       }));
     } catch (error) {
       // Same Idempotency-Key sent twice concurrently: the loser returns the winner's result.
@@ -215,15 +277,35 @@ export class PaymentsService {
       throw error;
     }
 
-    let result: Awaited<ReturnType<PaymentGateway['charge']>>;
-    try {
-      result = await this.gateway.charge({ paymentId, amount, method });
-    } catch (error) {
-      this.logger.error(`Gateway error for payment ${paymentId}`, error instanceof Error ? error.stack : undefined);
-      result = { ok: false, reason: 'gateway_error' };
-    }
-    await this.finalize(paymentId, result);
+    await this.startGateway({
+      paymentId,
+      amount,
+      method,
+      channel: 'web',
+      appHasSdk: false,
+      customer: {
+        name: invoiceInfo.guestName,
+        email: null,
+        phone: invoiceInfo.guestPhone ? `966${invoiceInfo.guestPhone}` : null,
+        city: null,
+      },
+      returnUrl: `${this.webUrl}/p/${token}`,
+    });
     const payment = await this.prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: PAYMENT_SELECT });
+    return this.toGuestResponse(payment);
+  }
+
+  /** The guest is back from Telr's page: settle the link's pending payment from Telr's answer. */
+  async verifyGuest(token: string, abandon = false) {
+    const payments = await this.prisma.payment.findMany({
+      where: { userId: null, invoices: { some: { payToken: token } } },
+      orderBy: { createdAt: 'desc' },
+      take: 1,
+      select: { id: true },
+    });
+    if (!payments.length) throw new NotFoundException('Payment not found');
+    await this.reconcile(payments[0].id, { giveUpPending: abandon });
+    const payment = await this.prisma.payment.findUniqueOrThrow({ where: { id: payments[0].id }, select: PAYMENT_SELECT });
     return this.toGuestResponse(payment);
   }
 
@@ -242,8 +324,16 @@ export class PaymentsService {
     return this.toGuestResponse(payment);
   }
 
-  /** The guest learns the outcome only: no ids of other records. */
-  private toGuestResponse(payment: { status: string; method: string; amount: number; transactionId: string | null; failureReason: string | null; completedAt: Date | null }) {
+  /** The guest learns the outcome only (and where to pay while pending): no ids of other records. */
+  private toGuestResponse(payment: {
+    status: string;
+    method: string;
+    amount: number;
+    transactionId: string | null;
+    failureReason: string | null;
+    completedAt: Date | null;
+    checkout: Prisma.JsonValue;
+  }) {
     return {
       status: payment.status.toLowerCase(),
       method: payment.method.toLowerCase(),
@@ -251,21 +341,8 @@ export class PaymentsService {
       transactionId: payment.transactionId,
       failureReason: payment.failureReason,
       completedAt: payment.completedAt,
+      checkout: payment.status === 'PENDING' ? ((payment.checkout as Checkout | null) ?? null) : null,
     };
-  }
-
-  /** A guest payment stuck in PENDING (crash mid-charge) releases its invoice, like `releaseStalePayments`. */
-  private async releaseStaleGuestPayments(token: string) {
-    const stale = await this.prisma.payment.findMany({
-      where: {
-        userId: null,
-        status: 'PENDING',
-        createdAt: { lt: new Date(Date.now() - STALE_PENDING_MS) },
-        invoices: { some: { payToken: token } },
-      },
-      select: { id: true },
-    });
-    for (const p of stale) await this.finalize(p.id, { ok: false, reason: 'timeout' });
   }
 
   async get(userId: string, paymentId: string) {
@@ -274,9 +351,117 @@ export class PaymentsService {
     return this.toResponse(payment);
   }
 
+  // ───────────── Gateway ─────────────
+
+  /** Creates the Telr order (or charges the mock) for a reserved payment. Any failure releases the invoices. */
+  private async startGateway(input: Omit<StartInput, 'description'> & { customer: TelrCustomer }) {
+    let started: Awaited<ReturnType<PaymentGateway['start']>>;
+    try {
+      const numbers = await this.prisma.invoice.findMany({ where: { paymentId: input.paymentId }, select: { number: true } });
+      started = await this.gateway.start({ ...input, description: `Sanad Car ${numbers.map((n) => n.number).join(' ')}` });
+    } catch (error) {
+      this.logger.error(`Gateway error for payment ${input.paymentId}: ${error instanceof Error ? error.message : String(error)}`);
+      await this.finalize(input.paymentId, { ok: false, reason: 'gateway_error' });
+      return;
+    }
+    if (started.kind === 'done') {
+      await this.finalize(input.paymentId, started.result);
+      return;
+    }
+    await this.prisma.payment.updateMany({
+      where: { id: input.paymentId, status: 'PENDING' },
+      data: {
+        provider: started.provider,
+        providerRef: started.ref,
+        providerTest: started.test,
+        channel: input.channel,
+        checkout: started.checkout,
+      },
+    });
+  }
+
+  /**
+   * Reads a pending gateway payment's outcome from Telr and settles it. Safe to call any number of times,
+   * from anywhere: Telr unreachable → left pending; finalize moves a PENDING payment exactly once.
+   */
+  async reconcile(paymentId: string, opts: { giveUpPending?: boolean } = {}) {
+    const p = await this.prisma.payment.findUnique({ where: { id: paymentId }, select: RECONCILE_SELECT });
+    if (!p || p.status !== 'PENDING' || !p.provider || !p.providerRef) return;
+    let status: Awaited<ReturnType<PaymentGateway['status']>>;
+    try {
+      status = await this.gateway.status({ ...p, providerRef: p.providerRef });
+    } catch (error) {
+      this.logger.warn(`Telr status check failed for payment ${p.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (status.kind === 'final') {
+      await this.finalize(p.id, status.result);
+    } else if (status.kind === 'pending' && (opts.giveUpPending || Date.now() - p.createdAt.getTime() > GATEWAY_EXPIRY_MS)) {
+      await this.finalize(p.id, { ok: false, reason: 'expired' });
+    } else if (status.kind === 'held') {
+      this.logger.warn(`Telr payment ${p.id} is authorised but on hold; waiting for capture`);
+    }
+  }
+
+  /**
+   * Telr's transaction advice (webhook). It only triggers a status check with Telr — the callback itself is
+   * never trusted for the outcome. A correctly signed advice also supplies the transaction reference that
+   * card refunds need, when Telr's order check didn't include it.
+   */
+  async handleAdvice(fields: Record<string, string | undefined>) {
+    const cartId = fields.tran_cartid ?? '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cartId)) return;
+    const signed = await this.gateway.verifyAdvice(fields);
+    if (!signed) this.logger.warn(`Telr advice for ${cartId} has no valid signature: used only as a trigger`);
+    await this.reconcile(cartId);
+    await this.flagLatePayment(cartId);
+
+    const tranRef = fields.tran_ref ?? '';
+    const isCharge = !/refund|void|release/i.test(fields.tran_type ?? '');
+    if (signed && isCharge && (fields.tran_status === 'A') && /^[A-Za-z0-9-]{1,64}$/.test(tranRef)) {
+      const p = await this.prisma.payment.findUnique({ where: { id: cartId }, select: { status: true, providerRef: true, transactionId: true, amount: true, walletAmount: true } });
+      const amountOk = p && fields.tran_amount !== undefined && Math.round(Number(fields.tran_amount) * 100) === p.amount - p.walletAmount;
+      if (p?.status === 'SUCCEEDED' && p.transactionId === p.providerRef && amountOk) {
+        await this.prisma.payment.updateMany({ where: { id: cartId, transactionId: p.providerRef }, data: { transactionId: tranRef } }).catch((error: unknown) => {
+          if (!isUniqueViolation(error)) throw error;
+        });
+      }
+    }
+  }
+
+  /**
+   * A payment given up (customer abandoned / expired) that Telr later reports as paid: the money was taken but
+   * the invoices were released. Never re-applied automatically (the invoice may have been paid again since):
+   * logged as an error for staff to refund in Telr.
+   */
+  private async flagLatePayment(paymentId: string) {
+    const p = await this.prisma.payment.findUnique({ where: { id: paymentId }, select: RECONCILE_SELECT });
+    if (!p || p.status !== 'FAILED' || !p.providerRef) return;
+    try {
+      const status = await this.gateway.status({ ...p, providerRef: p.providerRef });
+      if (status.kind === 'final' && status.result.ok) {
+        this.logger.error(`Telr reports payment ${p.id} (order ${p.providerRef}) as PAID after it was given up: refund it from Telr`);
+      }
+    } catch {
+      // Best effort only.
+    }
+  }
+
+  /** Background safety net: settles gateway payments whose customer never came back. */
+  async reconcilePending(limit = 50) {
+    const rows = await this.prisma.payment.findMany({
+      where: { status: 'PENDING', provider: { not: null }, createdAt: { lt: new Date(Date.now() - 2 * 60 * 1000) } },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+      select: { id: true },
+    });
+    for (const r of rows) await this.reconcile(r.id);
+    return rows.length;
+  }
+
   // ───────────── Internals ─────────────
 
-  private async finalize(paymentId: string, result: Awaited<ReturnType<PaymentGateway['charge']>>) {
+  private async finalize(paymentId: string, result: ChargeResult) {
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
       // Only a PENDING payment can be finalised, exactly once.
@@ -350,13 +535,24 @@ export class PaymentsService {
     });
   }
 
-  /** Recovers invoices left in PROCESSING by an interrupted payment attempt. */
-  private async releaseStalePayments(userId: string) {
+  /**
+   * Recovers invoices left in PROCESSING by an interrupted attempt (a user's, or a payment link's).
+   *  - Never reached the gateway (crash mid-start): failed after 15 minutes.
+   *  - Gateway payments: asked to Telr first — a payment the customer completed is never released.
+   */
+  private async releaseStalePayments(scope: { userId: string } | { token: string }) {
     const stale = await this.prisma.payment.findMany({
-      where: { userId, status: 'PENDING', createdAt: { lt: new Date(Date.now() - STALE_PENDING_MS) } },
-      select: { id: true },
+      where: {
+        ...('userId' in scope ? { userId: scope.userId } : { userId: null, invoices: { some: { payToken: scope.token } } }),
+        status: 'PENDING',
+        createdAt: { lt: new Date(Date.now() - 2 * 60 * 1000) },
+      },
+      select: { id: true, provider: true, createdAt: true },
     });
-    for (const p of stale) await this.finalize(p.id, { ok: false, reason: 'timeout' });
+    for (const p of stale) {
+      if (p.provider) await this.reconcile(p.id);
+      else if (Date.now() - p.createdAt.getTime() > STALE_PENDING_MS) await this.finalize(p.id, { ok: false, reason: 'timeout' });
+    }
   }
 
   private findByKey(userId: string, idempotencyKey: string) {
@@ -377,7 +573,14 @@ export class PaymentsService {
   }
 
   private toResponse(payment: NonNullable<Awaited<ReturnType<PaymentsService['findByKey']>>>) {
-    const { invoices, ...rest } = payment;
-    return { ...rest, status: rest.status.toLowerCase(), method: rest.method.toLowerCase(), invoiceIds: invoices.map((i) => i.id) };
+    const { invoices, checkout, ...rest } = payment;
+    return {
+      ...rest,
+      status: rest.status.toLowerCase(),
+      method: rest.method.toLowerCase(),
+      invoiceIds: invoices.map((i) => i.id),
+      /** While pending with Telr: where the customer completes the payment (hosted page URL or SDK links). */
+      checkout: rest.status === 'PENDING' ? ((checkout as Checkout | null) ?? null) : null,
+    };
   }
 }

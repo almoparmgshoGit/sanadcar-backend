@@ -18,8 +18,17 @@ const paySchema = z.strictObject({
   method: z.enum(['applepay', 'mada', 'card', 'tabby', 'wallet']),
   /** Take the wallet balance first and charge only the rest with `method`. */
   useWallet: z.boolean().default(false),
+  /** Where the customer pays: the website (Telr hosted page) or the app (Telr native SDK). */
+  channel: z.enum(['web', 'app']).default('app'),
+  /** App only: the build includes the Telr native SDK (false → the hosted page in an in-app browser). */
+  sdk: z.boolean().default(true),
 });
 type PayDto = z.infer<typeof paySchema>;
+
+const verifySchema = z.strictObject({
+  /** The customer closed or cancelled Telr's page / SDK: give the order up if Telr still has it open. */
+  abandon: z.boolean().default(false),
+});
 
 @Roles('CUSTOMER', 'TRADER')
 @Controller('payments')
@@ -37,7 +46,19 @@ export class PaymentsController {
   ) {
     const key = uuidSchema.safeParse(idempotencyKey);
     if (!key.success) throw new BadRequestException('Idempotency-Key header must be a UUID');
-    return this.payments.pay(user.id, key.data, dto.invoiceIds, METHODS[dto.method], dto.useWallet);
+    return this.payments.pay(user.id, key.data, dto.invoiceIds, METHODS[dto.method], dto.useWallet, dto.channel, dto.sdk);
+  }
+
+  /** Back from Telr's page or SDK: the server reads the outcome from Telr (the client's word is never used). */
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @Post(':id/verify')
+  @HttpCode(200)
+  verify(
+    @CurrentUser() user: AuthUser,
+    @Param('id', { schema: uuidSchema }) id: string,
+    @Body({ schema: verifySchema }) dto: z.infer<typeof verifySchema>,
+  ) {
+    return this.payments.verify(user.id, id, dto.abandon);
   }
 
   @Get(':id')

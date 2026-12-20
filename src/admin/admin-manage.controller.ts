@@ -112,6 +112,22 @@ const smsProviderSchema = z
   .refine((v) => !(v.apiKey && v.clearKey), 'apiKey and clearKey together')
   .refine((v) => Object.keys(v).length > 0, 'nothing to update');
 
+/** Telr keys: write-only, printable ASCII without spaces. `clear` lists keys to remove. */
+const telrKey = z.string().trim().min(6).max(500).regex(/^[\x21-\x7e]+$/, 'invalid key');
+const paymentGatewaySchema = z
+  .strictObject({
+    storeId: z.union([z.literal(''), z.string().trim().regex(/^\d{1,20}$/, 'invalid store id')]).optional(),
+    authKey: telrKey.optional(),
+    apiKey: telrKey.optional(),
+    remoteKey: telrKey.optional(),
+    adviceKey: telrKey.optional(),
+    clear: z.array(z.enum(['authKey', 'apiKey', 'remoteKey', 'adviceKey'])).max(4).optional(),
+    testMode: z.boolean().optional(),
+    cardRefunds: z.boolean().optional(),
+  })
+  .refine((v) => !(v.clear ?? []).some((k) => v[k] !== undefined), 'a key cannot be set and cleared together')
+  .refine((v) => Object.keys(v).length > 0, 'nothing to update');
+
 const recordPayoutSchema = z.strictObject({
   shopId: uuidSchema,
   /** The net amount (halalas) the staff member saw and is confirming. */
@@ -310,6 +326,23 @@ export class AdminManageController {
   @HttpCode(200)
   testSmsProvider(@CurrentStaff() s: AuthStaff) {
     return this.manage.testSmsProvider(s);
+  }
+
+  @AdminAccess('settings')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Put('settings/payment-gateway')
+  updatePaymentGateway(@CurrentStaff() s: AuthStaff, @Body({ schema: paymentGatewaySchema }) dto: z.infer<typeof paymentGatewaySchema>, @Req() req: Request) {
+    const { clear, ...rest } = dto;
+    const cleared = Object.fromEntries((clear ?? []).map((k) => [k, null]));
+    return this.manage.updatePaymentGateway(s, { ...rest, ...cleared }, clientMeta(req).ip);
+  }
+
+  @AdminAccess('settings')
+  @Throttle({ default: { limit: 6, ttl: 60_000 } })
+  @Post('settings/payment-gateway/test')
+  @HttpCode(200)
+  testPaymentGateway(@CurrentStaff() s: AuthStaff) {
+    return this.manage.testPaymentGateway(s);
   }
 
   // ── Payouts ──

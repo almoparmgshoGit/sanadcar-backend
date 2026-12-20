@@ -109,10 +109,12 @@ UPLOAD_DIR=${UPLOADS}
 
 # OTP by SMS (Authentica): set the API key from the dashboard (Settings → SMS verification).
 
-# The payment gateway is not integrated yet (mock only), so production needs this until it is.
-# Set to false once a real gateway is configured.
+# Payment gateway. Until the Telr keys are entered in the dashboard (Settings → Payment gateway) this stays
+# mock. Then: PAYMENT_PROVIDER=telr, ALLOW_MOCK_PROVIDERS=false, and set PUBLIC_WEB_URL / PUBLIC_API_URL.
 PAYMENT_PROVIDER=mock
 ALLOW_MOCK_PROVIDERS=true
+# The API's public base URL (no /api/v1): Telr's webhook goes to <PUBLIC_API_URL>/api/v1/payments/telr/advice.
+PUBLIC_API_URL=
 
 # Used once by "npm run db:seed" to create the first admin. Delete the password afterwards.
 ADMIN_EMAIL=

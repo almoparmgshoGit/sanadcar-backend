@@ -39,7 +39,7 @@ const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH']);
  * multipart. Rejects XML, form-encoded, text/plain etc. outright (no XXE / XML injection surface,
  * no "simple request" CSRF-style bodies, no parser confusion).
  */
-export function enforceContentType(multipartPaths: RegExp[]) {
+export function enforceContentType(multipartPaths: RegExp[], formPaths: RegExp[] = []) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!BODY_METHODS.has(req.method)) return next();
     const hasBody = req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) > 0;
@@ -47,7 +47,13 @@ export function enforceContentType(multipartPaths: RegExp[]) {
 
     const type = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
     const multipart = multipartPaths.some((re) => re.test(req.path));
-    const ok = multipart ? type === 'multipart/form-data' : type === 'application/json';
+    // Form bodies only where a third party can't send JSON (Telr's webhook).
+    const form = formPaths.some((re) => re.test(req.path));
+    const ok = multipart
+      ? type === 'multipart/form-data'
+      : form
+        ? type === 'application/x-www-form-urlencoded'
+        : type === 'application/json';
     if (ok) return next();
     res.status(415).json({ statusCode: 415, error: 'Unsupported Media Type', message: 'Unsupported content type' });
   };

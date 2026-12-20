@@ -404,6 +404,19 @@ model Payment {
   completedAt    DateTime?
   /// Halalas taken from the customer's wallet for this payment (the rest is charged with `method`).
   walletAmount   Int           @default(0)
+  /// Online gateway that handles the non-wallet part: "telr", or null (wallet only / mock provider).
+  provider       String?       @db.VarChar(10)
+  /// The gateway's order reference (Telr order ref). The status is always re-read from the gateway with it.
+  providerRef    String?       @unique @db.VarChar(64)
+  /// Where the customer pays: "web" (Telr hosted page) or "app" (Telr native SDK).
+  channel        String?       @db.VarChar(10)
+  /// The order was created in the gateway's test mode (no real money).
+  providerTest   Boolean       @default(false)
+  /// Where the customer completes the payment, kept so a retry (same Idempotency-Key) resumes it:
+  /// { kind: "redirect", url } or { kind: "sdk", tokenUrl, orderUrl }. Cleared once finalised.
+  checkout       Json?
+  /// Halalas already refunded to the card through the gateway (never more than amount - walletAmount).
+  cardRefunded   Int           @default(0)
 
   invoices           Invoice[]
   walletTransactions WalletTransaction[]
@@ -560,6 +573,25 @@ model PlatformSettings {
   mapboxToken      String   @default("") @db.VarChar(300)
   /// Mapbox style URL, mapbox://styles/<user>/<style>. Empty = mapbox/streets-v12.
   mapboxStyle      String   @default("") @db.VarChar(200)
+  /// Telr payment gateway, set by a system administrator. The store ID is not secret; every key is AES-256-GCM
+  /// encrypted (DATA_ENCRYPTION_KEY) and never returned by the API (only its last 4 characters).
+  telrStoreId        String  @default("") @db.VarChar(20)
+  /// Hosted payment page key (website): order.json "authkey".
+  telrAuthKeyEnc     String? @db.Text
+  telrAuthKeyLast4   String? @db.VarChar(4)
+  /// Telr Payments API key (mobile SDK): Basic auth password, the user being the store ID.
+  telrApiKeyEnc      String? @db.Text
+  telrApiKeyLast4    String? @db.VarChar(4)
+  /// Remote API key (card refunds), given by Telr once Remote integration is enabled.
+  telrRemoteKeyEnc   String? @db.Text
+  telrRemoteKeyLast4 String? @db.VarChar(4)
+  /// Transaction advice (webhook) secret: checks tran_check on Telr's callbacks.
+  telrAdviceKeyEnc   String? @db.Text
+  telrAdviceKeyLast4 String? @db.VarChar(4)
+  /// Orders are created in Telr test mode (no real money). Switched off for production.
+  telrTestMode       Boolean @default(true)
+  /// Staff may refund to the customer's card through Telr (needs the Remote API key).
+  telrCardRefunds    Boolean @default(false)
   updatedAt        DateTime @updatedAt
   updatedById      String?  @db.Uuid
 }
@@ -857,12 +889,17 @@ model Refund {
   reference           String             @unique @db.VarChar(20)
   invoiceId           String             @db.Uuid
   invoice             Invoice            @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
-  customerId          String             @db.Uuid
-  customer            User               @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  /// Null for a guest invoice (refunded to the card only).
+  customerId          String?            @db.Uuid
+  customer            User?              @relation(fields: [customerId], references: [id], onDelete: Restrict)
   shopId              String             @db.Uuid
   shop                Shop               @relation(fields: [shopId], references: [id], onDelete: Restrict)
-  /// Halalas credited to the customer's wallet.
+  /// Halalas given back: credited to the customer's wallet, or refunded to the card through the gateway.
   amount              Int
+  /// Where the money went.
+  destination         RefundDestination  @default(WALLET)
+  /// Card refunds: the gateway's refund transaction reference.
+  providerRef         String?            @db.VarChar(64)
   reason              String             @db.VarChar(300)
   /// True when the shop had already been paid out for the invoice.
   afterPayout         Boolean
@@ -948,6 +985,13 @@ enum RefundDeduction {
   FULL
   NONE
   CUSTOM
+}
+
+enum RefundDestination {
+  /// Credited to the customer's Sanad Car wallet.
+  WALLET
+  /// Refunded to the card / Apple Pay used, through the payment gateway (Telr Remote API).
+  CARD
 }
 
 // ───────────────────────────── Shop staff (employees of a shop) ─────────────────────────────

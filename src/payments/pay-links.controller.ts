@@ -6,9 +6,10 @@ import { PAY_TOKEN_PATTERN } from '../common/random-codes.js';
 import { uuidSchema } from '../common/validation.js';
 import { PaymentsService } from './payments.service.js';
 
-const GUEST_METHODS = { applepay: 'APPLEPAY', mada: 'MADA', card: 'CARD' } as const;
+const GUEST_METHODS = { applepay: 'APPLEPAY', mada: 'MADA', card: 'CARD', tabby: 'TABBY' } as const;
 
-const guestPaySchema = z.strictObject({ method: z.enum(['applepay', 'mada', 'card']) });
+const guestPaySchema = z.strictObject({ method: z.enum(['applepay', 'mada', 'card', 'tabby']) });
+const verifySchema = z.strictObject({ abandon: z.boolean().default(false) });
 type GuestPayDto = z.infer<typeof guestPaySchema>;
 
 /** A malformed token is a 404 like an unknown one (nothing tells a guess apart from an expired link). */
@@ -44,5 +45,13 @@ export class PayLinksController {
     const key = uuidSchema.safeParse(idempotencyKey);
     if (!key.success) throw new BadRequestException('Idempotency-Key header must be a UUID');
     return this.payments.payGuest(checkToken(token), key.data, GUEST_METHODS[dto.method]);
+  }
+
+  /** Back from Telr's page: the outcome is read from Telr, never from the browser. */
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post(':token/verify')
+  @HttpCode(200)
+  verify(@Param('token') token: string, @Body({ schema: verifySchema }) dto: z.infer<typeof verifySchema>) {
+    return this.payments.verifyGuest(checkToken(token), dto.abandon);
   }
 }

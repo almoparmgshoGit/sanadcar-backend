@@ -1,3 +1,4 @@
+import { PaymentsModule } from '../payments/payments.module.js';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module.js';
 import { PayoutsModule } from '../payouts/payouts.module.js';
@@ -15,7 +16,7 @@ import { AdminStatsService } from './admin-stats.service.js';
 import { AuditService } from './audit.service.js';
 
 @Module({
-  imports: [AuthModule, ShopsModule, PayoutsModule, ReviewsModule],
+  imports: [AuthModule, ShopsModule, PayoutsModule, ReviewsModule, PaymentsModule],
   controllers: [AdminAuthController, AdminController, AdminManageController, AdminEditController],
   providers: [AdminAuthService, AdminDataService, AdminManageService, AdminEditService, AdminStatsService, AuditService],
 })
