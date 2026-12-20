@@ -592,6 +592,12 @@ model PlatformSettings {
   telrTestMode       Boolean @default(true)
   /// Staff may refund to the customer's card through Telr (needs the Remote API key).
   telrCardRefunds    Boolean @default(false)
+  /// Which payment gateway runs: "telr" or "mock" (demo). Null = PAYMENT_PROVIDER from the server env.
+  paymentProvider    String? @db.VarChar(10)
+  /// The customer website, e.g. https://sanadcar.sa (payment pages and links). Null = PUBLIC_WEB_URL.
+  publicWebUrl       String? @db.VarChar(200)
+  /// The API's public base URL (Telr's webhook). Null = PUBLIC_API_URL.
+  publicApiUrl       String? @db.VarChar(200)
   updatedAt        DateTime @updatedAt
   updatedById      String?  @db.Uuid
 }

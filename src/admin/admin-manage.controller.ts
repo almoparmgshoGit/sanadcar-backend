@@ -114,6 +114,14 @@ const smsProviderSchema = z
 
 /** Telr keys: write-only, printable ASCII without spaces. `clear` lists keys to remove. */
 const telrKey = z.string().trim().min(6).max(500).regex(/^[\x21-\x7e]+$/, 'invalid key');
+/** https://host[:port] with no path (a trailing slash is dropped). http only outside production. */
+const publicOrigin = z
+  .string()
+  .trim()
+  .max(200)
+  .transform((v) => v.replace(/\/+$/, ''))
+  .pipe(z.string().regex(/^https?:\/\/[^/?#\s]+$/, 'must be like https://example.com'))
+  .refine((v) => process.env.NODE_ENV !== 'production' || v.startsWith('https://'), 'must use https');
 const paymentGatewaySchema = z
   .strictObject({
     storeId: z.union([z.literal(''), z.string().trim().regex(/^\d{1,20}$/, 'invalid store id')]).optional(),
@@ -124,6 +132,11 @@ const paymentGatewaySchema = z
     clear: z.array(z.enum(['authKey', 'apiKey', 'remoteKey', 'adviceKey'])).max(4).optional(),
     testMode: z.boolean().optional(),
     cardRefunds: z.boolean().optional(),
+    /** telr = real payments, mock = demo, null = the server default (PAYMENT_PROVIDER). */
+    provider: z.enum(['mock', 'telr']).nullable().optional(),
+    /** Public base URLs (origin only, e.g. https://sanadcar.sa); null = the server default. */
+    publicWebUrl: publicOrigin.nullable().optional(),
+    publicApiUrl: publicOrigin.nullable().optional(),
   })
   .refine((v) => !(v.clear ?? []).some((k) => v[k] !== undefined), 'a key cannot be set and cleared together')
   .refine((v) => Object.keys(v).length > 0, 'nothing to update');

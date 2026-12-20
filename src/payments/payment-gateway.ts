@@ -1,7 +1,5 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { randomInt, randomUUID } from 'node:crypto';
-import type { Env } from '../config/env.js';
 import { API_PREFIX } from '../common/constants.js';
 import type { PaymentMethod } from '../generated/prisma/client.js';
 import { SettingsService, type TelrConfig } from '../settings/settings.service.js';
@@ -57,7 +55,8 @@ const PANELS: Record<StartInput['method'], string> = { APPLEPAY: 'applepay', MAD
 
 /**
  * Payment provider boundary.
- *  - mock (development only): settles at once. Env validation refuses it in production unless ALLOW_MOCK_PROVIDERS=true.
+ *  - mock (demo): settles at once. Refused in production unless ALLOW_MOCK_PROVIDERS=true.
+ *  The provider and the public URLs come from the dashboard (Settings → Payment gateway), else the server env.
  *  - telr: creates a Telr order and returns where the customer pays; the outcome is read back from Telr.
  * Rules:
  *  - The amount sent to Telr is the server-computed amount from the DB, never the client's.
@@ -68,39 +67,48 @@ const PANELS: Record<StartInput['method'], string> = { APPLEPAY: 'applepay', MAD
 @Injectable()
 export class PaymentGateway {
   private readonly logger = new Logger(PaymentGateway.name);
-  readonly provider: Env['PAYMENT_PROVIDER'];
-  private readonly webhookUrl: string | null;
-  private readonly fallbackEmailDomain: string | null;
-
   constructor(
-    config: ConfigService<Env, true>,
     private readonly settings: SettingsService,
     private readonly telr: TelrClient,
-  ) {
-    this.provider = config.get('PAYMENT_PROVIDER', { infer: true });
-    const api = config.get('PUBLIC_API_URL', { infer: true });
-    this.webhookUrl = api ? `${new URL(api).origin}/${API_PREFIX}/payments/telr/advice` : null;
-    const web = config.get('PUBLIC_WEB_URL', { infer: true });
-    this.fallbackEmailDomain = web ? new URL(web).hostname : null;
+  ) {}
+
+  /** The gateway in use (dashboard choice, else the server env). */
+  provider() {
+    return this.settings.paymentProvider();
   }
 
-  /** The webhook URL to paste in Telr's "Transaction advice" settings (null without PUBLIC_API_URL). */
-  get adviceUrl() {
-    return this.webhookUrl;
+  /** The webhook URL to paste in Telr's "Transaction advice" settings (null without the API's public URL). */
+  async adviceUrl() {
+    const { api } = await this.settings.publicUrls();
+    return api ? `${new URL(api).origin}/${API_PREFIX}/payments/telr/advice` : null;
+  }
+
+  /** The website's host name (Telr's placeholder email and test return pages). */
+  private async webHost() {
+    const { web } = await this.settings.publicUrls();
+    return web ? new URL(web).hostname : null;
   }
 
   /** Refuses (before anything is reserved) when the gateway can't take this payment. */
   async ensureReady(channel: PaymentChannel, method: StartInput['method'], appHasSdk = true) {
-    if (this.provider !== 'telr') return;
+    if ((await this.provider()) !== 'telr') {
+      if (!this.settings.mockAllowed) throw new ServiceUnavailableException('Online payment is not available right now');
+      return;
+    }
     const c = await this.settings.telrConfig();
     const needsSdk = usesSdk(channel, method, appHasSdk);
+    if (!needsSdk && !(await this.settings.publicUrls()).web) throw new ServiceUnavailableException('Online payment is not available right now');
     if (!c.storeId || !(needsSdk ? c.apiKey : c.authKey)) {
       throw new ServiceUnavailableException('Online payment is not available right now');
     }
   }
 
   async start(input: StartInput): Promise<StartResult> {
-    if (this.provider === 'mock') return { kind: 'done', result: await mockCharge(input.method) };
+    if ((await this.provider()) === 'mock') {
+      if (!this.settings.mockAllowed) throw new ServiceUnavailableException('Online payment is not available right now');
+      return { kind: 'done', result: await mockCharge(input.method) };
+    }
+    const host = await this.webHost();
 
     const c = await this.settings.telrConfig();
     const order = {
@@ -108,8 +116,8 @@ export class PaymentGateway {
       amount: input.amount,
       description: input.description,
       test: c.testMode,
-      customer: { ...input.customer, email: input.customer.email ?? this.fallbackEmail(c) },
-      webhookUrl: this.webhookUrl,
+      customer: { ...input.customer, email: input.customer.email ?? fallbackEmail(host) },
+      webhookUrl: await this.adviceUrl(),
     };
     if (usesSdk(input.channel, input.method, input.appHasSdk)) {
       const created = await this.telr.createSdkOrder(sdkCreds(c), order);
@@ -149,12 +157,13 @@ export class PaymentGateway {
    */
   async testConnection(): Promise<Record<'hosted' | 'sdk', { ok: boolean; message: string } | null>> {
     const c = await this.settings.telrConfig();
+    const host = await this.webHost();
     const order = {
       cartId: `test-${randomUUID()}`,
       amount: 100,
       description: 'Sanad Car connection test',
       test: true,
-      customer: { name: null, email: this.fallbackEmail(c) ?? 'no-reply@example.com', phone: null, city: null },
+      customer: { name: null, email: fallbackEmail(host) ?? 'no-reply@example.com', phone: null, city: null },
       webhookUrl: null,
     };
     const run = async (fn: () => Promise<unknown>) => {
@@ -165,7 +174,7 @@ export class PaymentGateway {
         return { ok: false, message: error instanceof Error ? error.message.slice(0, 200) : 'error' };
       }
     };
-    const back = this.fallbackEmailDomain ? `https://${this.fallbackEmailDomain}/` : 'https://example.com/';
+    const back = host ? `https://${host}/` : 'https://example.com/';
     return {
       hosted:
         c.storeId && c.authKey
@@ -206,11 +215,10 @@ export class PaymentGateway {
     return { kind: 'final', result: { ok: true, transactionId: s.transactionRef ?? payment.providerRef } };
   }
 
-  private fallbackEmail(_c: TelrConfig) {
-    // Telr's Payments API requires an email; most customers sign up with a phone only.
-    return this.fallbackEmailDomain ? `no-reply@${this.fallbackEmailDomain}` : null;
-  }
 }
+
+/** Telr's Payments API requires an email; most customers sign up with a phone only. */
+const fallbackEmail = (host: string | null) => (host ? `no-reply@${host}` : null);
 
 const hostedCreds = (c: TelrConfig) => {
   if (!c.storeId || !c.authKey) throw new ServiceUnavailableException('Online payment is not available right now');

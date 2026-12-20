@@ -109,8 +109,8 @@ UPLOAD_DIR=${UPLOADS}
 
 # OTP by SMS (Authentica): set the API key from the dashboard (Settings → SMS verification).
 
-# Payment gateway. Until the Telr keys are entered in the dashboard (Settings → Payment gateway) this stays
-# mock. Then: PAYMENT_PROVIDER=telr, ALLOW_MOCK_PROVIDERS=false, and set PUBLIC_WEB_URL / PUBLIC_API_URL.
+# Payment gateway: chosen in the dashboard (Settings → Payment gateway), together with the keys and the public
+# website / API URLs. These lines are only the fallback used until the dashboard sets them.
 PAYMENT_PROVIDER=mock
 ALLOW_MOCK_PROVIDERS=true
 # The API's public base URL (no /api/v1): Telr's webhook goes to <PUBLIC_API_URL>/api/v1/payments/telr/advice.

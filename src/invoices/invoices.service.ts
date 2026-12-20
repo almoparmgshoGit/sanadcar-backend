@@ -11,8 +11,6 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { paginate } from '../common/validation.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
-import { ConfigService } from '@nestjs/config';
-import type { Env } from '../config/env.js';
 import {
   newInvoiceNumber,
   newPayToken,
@@ -141,25 +139,18 @@ function statusFilter(
 
 @Injectable()
 export class InvoicesService {
-  private readonly webUrl: string | undefined;
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly files: FileStorageService,
     private readonly settings: SettingsService,
-    config: ConfigService<Env, true>,
-  ) {
-    this.webUrl = config
-      .get('PUBLIC_WEB_URL', { infer: true })
-      ?.replace(/\/+$/, '');
-  }
+  ) {}
 
   /**
    * The shop's view of an invoice. `customer` is always filled (a guest shows the name the shop typed),
    * `guest` tells them apart, and `payUrl` is the guest's payment link once the shop created it.
    */
-  private toTraderInvoice({
+  private toTraderInvoice(webUrl: string | null, {
     customer,
     guestPhone,
     guestName,
@@ -173,7 +164,7 @@ export class InvoicesService {
         name: guestName ?? GUEST_LABEL,
         phone: guestPhone ?? '',
       },
-      payUrl: payToken && this.webUrl ? `${this.webUrl}/p/${payToken}` : null,
+      payUrl: payToken && webUrl ? `${webUrl}/p/${payToken}` : null,
     };
   }
 
@@ -303,7 +294,7 @@ export class InvoicesService {
       select: TRADER_INVOICE_SELECT,
     });
     if (!row) throw new NotFoundException('Invoice not found');
-    return this.toTraderInvoice(row);
+    return this.toTraderInvoice((await this.settings.publicUrls()).web, row);
   }
 
   /**
@@ -563,9 +554,9 @@ export class InvoicesService {
    * the customer sees the invoice and pays online. Created once (a random 32-byte secret) and reused.
    */
   async createPayLink(ownerId: string, id: string) {
-    if (!this.webUrl) {
+    if (!(await this.settings.publicUrls()).web) {
       throw new ServiceUnavailableException(
-        'Payment links are not configured (PUBLIC_WEB_URL)',
+        'Payment links are not configured (website URL)',
       );
     }
     const invoice = await this.prisma.invoice.findFirst({
@@ -660,8 +651,9 @@ export class InvoicesService {
       }),
       this.prisma.invoice.count({ where }),
     ]);
+    const { web } = await this.settings.publicUrls();
     return {
-      items: rows.map((r) => this.toTraderInvoice(r)),
+      items: rows.map((r) => this.toTraderInvoice(web, r)),
       page: q.page,
       limit: q.limit,
       total,

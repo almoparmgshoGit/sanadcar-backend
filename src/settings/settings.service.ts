@@ -36,8 +36,17 @@ export type TelrConfig = {
   cardRefunds: boolean;
 } & Record<TelrKey, string | null>;
 
-/** Dashboard change to Telr. A key: a new value, null = remove it, undefined = keep it. */
-export type TelrPatch = { storeId?: string; testMode?: boolean; cardRefunds?: boolean } & Partial<Record<TelrKey, string | null>>;
+export type PaymentProvider = 'mock' | 'telr';
+
+/** Dashboard change to Telr. A key: a new value, null = remove it, undefined = keep it. Provider and URLs: null = use the server env. */
+export type TelrPatch = {
+  storeId?: string;
+  testMode?: boolean;
+  cardRefunds?: boolean;
+  provider?: PaymentProvider | null;
+  publicWebUrl?: string | null;
+  publicApiUrl?: string | null;
+} & Partial<Record<TelrKey, string | null>>;
 /** Short cache: settings are read on hot paths (payments, payouts) but change rarely. */
 const CACHE_MS = 30_000;
 
@@ -106,12 +115,36 @@ export class SettingsService {
     private readonly crypto: FieldCryptoService,
     config: ConfigService<Env, true>,
   ) {
-    const web = config.get('PUBLIC_WEB_URL', { infer: true });
-    this.webOrigin = web ? new URL(web).origin : null;
+    const trim = (url: string | undefined) => (url ? url.replace(/\/+$/, '') : null);
+    this.env = {
+      provider: config.get('PAYMENT_PROVIDER', { infer: true }),
+      web: trim(config.get('PUBLIC_WEB_URL', { infer: true })),
+      api: trim(config.get('PUBLIC_API_URL', { infer: true })),
+    };
+    this.mockAllowed = config.get('NODE_ENV', { infer: true }) !== 'production' || config.get('ALLOW_MOCK_PROVIDERS', { infer: true });
   }
 
-  /** The website origin: the app's WebView map runs under it, so keys restricted to the site also work there. */
-  private readonly webOrigin: string | null;
+  /** Server env fallbacks for what the dashboard can set (payment gateway, public URLs). */
+  private readonly env: { provider: PaymentProvider; web: string | null; api: string | null };
+  /** The demo payment provider runs only in development, or where the env allows mock providers. */
+  readonly mockAllowed: boolean;
+
+  /** The payment gateway in use: the dashboard choice, else PAYMENT_PROVIDER. */
+  async paymentProvider(): Promise<PaymentProvider> {
+    const s = await this.get();
+    return s.paymentProvider === 'telr' || s.paymentProvider === 'mock' ? s.paymentProvider : this.env.provider;
+  }
+
+  /** Public base URLs (no trailing slash): the dashboard values, else PUBLIC_WEB_URL / PUBLIC_API_URL. */
+  async publicUrls(): Promise<{ web: string | null; api: string | null }> {
+    const s = await this.get();
+    return { web: s.publicWebUrl ?? this.env.web, api: s.publicApiUrl ?? this.env.api };
+  }
+
+  /** The env values the dashboard shows as defaults. */
+  envDefaults() {
+    return this.env;
+  }
 
   async get(): Promise<PlatformSettings> {
     if (this.cached && Date.now() - this.cached.at < CACHE_MS) return this.cached.value;
@@ -155,6 +188,9 @@ export class SettingsService {
     if (patch.storeId !== undefined) data.telrStoreId = patch.storeId;
     if (patch.testMode !== undefined) data.telrTestMode = patch.testMode;
     if (patch.cardRefunds !== undefined) data.telrCardRefunds = patch.cardRefunds;
+    if (patch.provider !== undefined) data.paymentProvider = patch.provider;
+    if (patch.publicWebUrl !== undefined) data.publicWebUrl = patch.publicWebUrl;
+    if (patch.publicApiUrl !== undefined) data.publicApiUrl = patch.publicApiUrl;
     for (const k of TELR_KEYS) {
       const value = patch[k];
       if (value === undefined) continue;
@@ -211,6 +247,7 @@ export class SettingsService {
   /** What the mobile app may know: support channels, policies and enabled payment methods. */
   async publicConfig() {
     const s = await this.get();
+    const { web } = await this.publicUrls();
     return {
       support: { email: s.supportEmail || null, phone: s.supportPhone || null, whatsapp: s.supportWhatsapp || null },
       termsUrl: s.termsUrl || null,
@@ -225,7 +262,7 @@ export class SettingsService {
       /** VAT on new invoices: percent (0 = no VAT). Lets the app preview totals; the server is authoritative. */
       vatPct: (s.vatEnabled ? s.vatBps : 0) / 100,
       /** Which map to draw, with its public key. */
-      maps: { ...publicMaps(s), webOrigin: this.webOrigin },
+      maps: { ...publicMaps(s), webOrigin: web ? new URL(web).origin : null },
     };
   }
 }

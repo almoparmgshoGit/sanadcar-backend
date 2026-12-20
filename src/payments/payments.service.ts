@@ -1,6 +1,4 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import type { Env } from '../config/env.js';
 import type { PaymentMethod, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { isUniqueViolation } from '../common/prisma-errors.js';
@@ -67,7 +65,6 @@ const RECONCILE_SELECT = {
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
-  private readonly webUrl: string | null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -75,11 +72,7 @@ export class PaymentsService {
     private readonly notifications: NotificationsService,
     private readonly settings: SettingsService,
     private readonly wallet: WalletService,
-    config: ConfigService<Env, true>,
-  ) {
-    const web = config.get('PUBLIC_WEB_URL', { infer: true });
-    this.webUrl = web ? web.replace(/\/+$/, '') : null;
-  }
+  ) {}
 
   /**
    * `method: WALLET` pays everything from the wallet (refused if the balance is short).
@@ -163,7 +156,7 @@ export class PaymentsService {
         channel,
         appHasSdk,
         customer: { name: user.name, email: user.email, phone: `966${user.phone}`, city: user.governorate },
-        returnUrl: `${this.webUrl}/pay/return?payment=${paymentId}${channel === 'app' ? '&app=1' : ''}`,
+        returnUrl: `${(await this.settings.publicUrls()).web}/pay/return?payment=${paymentId}${channel === 'app' ? '&app=1' : ''}`,
       });
     }
     return this.get(userId, paymentId);
@@ -231,7 +224,7 @@ export class PaymentsService {
         s.payApplePay && 'applepay',
         s.payMada && 'mada',
         s.payCard && 'card',
-        s.payTabby && this.gateway.provider === 'telr' && 'tabby',
+        s.payTabby && (await this.gateway.provider()) === 'telr' && 'tabby',
       ].filter(Boolean) as string[],
     };
   }
@@ -245,7 +238,7 @@ export class PaymentsService {
     if (previous) return this.replayGuest(previous, token);
 
     if (!(await this.settings.isMethodEnabled(method))) throw new BadRequestException('This payment method is currently unavailable');
-    if (method === 'TABBY' && this.gateway.provider !== 'telr') throw new BadRequestException('This payment method is currently unavailable');
+    if (method === 'TABBY' && (await this.gateway.provider()) !== 'telr') throw new BadRequestException('This payment method is currently unavailable');
     await this.gateway.ensureReady('web', method);
     await this.releaseStalePayments({ token });
 
@@ -289,7 +282,7 @@ export class PaymentsService {
         phone: invoiceInfo.guestPhone ? `966${invoiceInfo.guestPhone}` : null,
         city: null,
       },
-      returnUrl: `${this.webUrl}/p/${token}`,
+      returnUrl: `${(await this.settings.publicUrls()).web}/p/${token}`,
     });
     const payment = await this.prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: PAYMENT_SELECT });
     return this.toGuestResponse(payment);

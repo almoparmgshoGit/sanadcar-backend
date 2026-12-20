@@ -307,6 +307,9 @@ export class AdminManageService {
       telrAdviceKeyLast4,
       telrTestMode,
       telrCardRefunds,
+      paymentProvider: mode,
+      publicWebUrl,
+      publicApiUrl,
       ...s
     } = await this.settings.getPublic();
     return {
@@ -324,8 +327,16 @@ export class AdminManageService {
       // "Payment gateway" section (Telr). Keys are write-only: only whether each is set and its last 4 characters.
       gateway: {
         provider: 'telr' as const,
-        /** The server runs the real gateway (PAYMENT_PROVIDER=telr); otherwise payments are the demo provider. */
-        active: this.gateway.provider === 'telr',
+        /** Payments go through Telr (dashboard choice, else PAYMENT_PROVIDER); otherwise the demo provider. */
+        active: (await this.gateway.provider()) === 'telr',
+        /** The dashboard choice: null = the server default below. */
+        mode: mode as 'mock' | 'telr' | null,
+        /** The demo provider may run on this server (development, or ALLOW_MOCK_PROVIDERS). */
+        mockAllowed: this.settings.mockAllowed,
+        /** Website and API public URLs set in the dashboard (null = the server default). */
+        publicWebUrl,
+        publicApiUrl,
+        defaults: this.settings.envDefaults(),
         storeId: telrStoreId,
         authKeyLast4: telrAuthKeyLast4,
         apiKeyLast4: telrApiKeyLast4,
@@ -334,7 +345,7 @@ export class AdminManageService {
         testMode: telrTestMode,
         cardRefunds: telrCardRefunds,
         /** To paste in Telr's "Transaction advice" settings (null when PUBLIC_API_URL isn't set). */
-        adviceUrl: this.gateway.adviceUrl,
+        adviceUrl: await this.gateway.adviceUrl(),
       },
     };
   }
@@ -374,6 +385,21 @@ export class AdminManageService {
         throw new BadRequestException({ message: 'gateway_incomplete', fields: ['remoteKey'] });
       }
     }
+    if (patch.provider === 'mock' && !this.settings.mockAllowed) {
+      throw new BadRequestException({ message: 'mock_not_allowed' });
+    }
+    if (patch.provider === 'telr') {
+      // Switching on real payments needs what Telr uses: the store ID, a key, and the website (return pages).
+      const c = await this.settings.telrConfig();
+      const urls = await this.settings.publicUrls();
+      const after = <T>(value: T | null | undefined, current: T | null) => (value === undefined ? current : value);
+      const missing = [
+        !after(patch.storeId, c.storeId) && 'storeId',
+        !after(patch.authKey, c.authKey) && !after(patch.apiKey, c.apiKey) && 'authKey',
+        !after(patch.publicWebUrl, urls.web) && 'publicWebUrl',
+      ].filter(Boolean);
+      if (missing.length) throw new BadRequestException({ message: 'gateway_not_ready', fields: missing });
+    }
     await this.settings.updateTelr(patch, actor.id);
     const labels: Record<string, string> = { authKey: 'مفتاح صفحة الدفع', apiKey: 'مفتاح API للتطبيق', remoteKey: 'مفتاح الاسترجاع', adviceKey: 'مفتاح الإشعارات' };
     const changes = [
@@ -381,6 +407,9 @@ export class AdminManageService {
       ...TELR_KEYS.map((k) => (patch[k] === null ? `حذف ${labels[k]}` : patch[k] !== undefined ? `${labels[k]} جديد ينتهي بـ ${patch[k]!.slice(-4)}` : null)),
       patch.testMode !== undefined ? (patch.testMode ? 'تفعيل الوضع التجريبي' : 'إيقاف الوضع التجريبي (دفع حقيقي)') : null,
       patch.cardRefunds !== undefined ? (patch.cardRefunds ? 'تفعيل الاسترجاع للبطاقة' : 'إيقاف الاسترجاع للبطاقة') : null,
+      patch.provider !== undefined ? `البوابة: ${patch.provider === 'telr' ? 'Telr' : patch.provider === 'mock' ? 'تجريبية' : 'الافتراضي'}` : null,
+      patch.publicWebUrl !== undefined ? `رابط الموقع ${patch.publicWebUrl ?? 'الافتراضي'}` : null,
+      patch.publicApiUrl !== undefined ? `رابط الـ API ${patch.publicApiUrl ?? 'الافتراضي'}` : null,
     ].filter(Boolean);
     await this.audit.log({
       staffId: actor.id,

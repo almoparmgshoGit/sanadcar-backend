@@ -1,7 +1,5 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ConfigService } from '@nestjs/config';
-import type { Env } from '../config/env.js';
 import type { SettingsService, TelrConfig } from '../settings/settings.service.js';
 import { PaymentGateway } from './payment-gateway.js';
 import { TelrClient, fromMajor, toMajor } from './telr.client.js';
@@ -123,13 +121,12 @@ describe('TelrClient', () => {
 });
 
 describe('PaymentGateway.status (Telr record vs ours)', () => {
-  const config = { get: (k: string) => ({ PAYMENT_PROVIDER: 'telr', PUBLIC_WEB_URL: 'https://sanadcar.example' })[k] } as unknown as ConfigService<Env, true>;
   const settings = { telrConfig: async (): Promise<TelrConfig> => ({ ...CREDS, testMode: true, cardRefunds: false, remoteKey: null, adviceKey: null }) } as unknown as SettingsService;
   const payment = { id: PAYMENT_ID, amount: 15_000, walletAmount: 3_500, providerRef: 'R', providerTest: true, checkout: { kind: 'redirect', url: 'u' } };
 
   const statusWith = async (order: Record<string, unknown>) => {
     mockFetch(200, { order: { ref: 'R', cartid: PAYMENT_ID, currency: 'SAR', test: 1, amount: '115.00', status: { code: 3, text: 'Paid' }, ...order } });
-    return new PaymentGateway(config, settings, new TelrClient()).status(payment);
+    return new PaymentGateway(settings, new TelrClient()).status(payment);
   };
 
   it('pays only the non-wallet part, matched against the DB', async () => {

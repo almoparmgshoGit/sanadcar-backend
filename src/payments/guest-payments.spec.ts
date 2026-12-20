@@ -7,8 +7,6 @@ import type { SettingsService } from '../settings/settings.service.js';
 import type { WalletService } from '../wallet/wallet.service.js';
 import type { PaymentGateway } from './payment-gateway.js';
 import { PaymentsService } from './payments.service.js';
-import type { ConfigService } from '@nestjs/config';
-import type { Env } from '../config/env.js';
 
 const TOKEN = newPayToken();
 const KEY = '7b0f4c56-3a51-4d0e-9a1e-2f7d3c9e8a10';
@@ -58,9 +56,12 @@ function setup(opts: { invoiceStatus?: string; existingPayment?: { payToken: str
     },
   };
   const notifications = { create: vi.fn(), notifyShop: vi.fn() };
-  const settings = { isMethodEnabled: vi.fn(async () => true) };
+  const settings = {
+    isMethodEnabled: vi.fn(async () => true),
+    publicUrls: vi.fn(async () => ({ web: 'https://sanadcar.example', api: null })),
+  };
   const gateway = {
-    provider: 'mock',
+    provider: vi.fn(async () => 'mock'),
     ensureReady: vi.fn(async () => undefined),
     start: vi.fn(async () => ({ kind: 'done' as const, result: { ok: true as const, transactionId: 'TX-1' } })),
   };
@@ -70,7 +71,6 @@ function setup(opts: { invoiceStatus?: string; existingPayment?: { payToken: str
     notifications as unknown as NotificationsService,
     settings as unknown as SettingsService,
     { apply: vi.fn() } as unknown as WalletService,
-    { get: () => 'https://sanadcar.example' } as unknown as ConfigService<Env, true>,
   );
   return { service, prisma, notifications, gateway, invoice };
 }
